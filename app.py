@@ -539,9 +539,6 @@ def atualizar_pdf_mantendo_layout(
                 continue
 
             texto_novo = formatar_preco_brasileiro(novo_valor)
-            tinha_rs = "R$" in texto_original.upper()
-            # Se o "R$" é um texto separado no PDF, escreve só o número.
-            texto_pdf = texto_novo if tinha_rs else texto_novo.replace("R$ ", "")
             caixa_original = preco["rect"]
 
             pagina.add_redact_annot(
@@ -551,15 +548,13 @@ def atualizar_pdf_mantendo_layout(
                     caixa_original.x1 + 1.5,
                     caixa_original.y1 + 1.0,
                 ),
-                fill=False,  # não pinta de branco: mantém o fundo cinza
+                fill=(1, 1, 1),
             )
 
             substituicoes.append(
                 {
                     "texto_original": texto_original,
                     "texto_novo": texto_novo,
-                    "texto_pdf": texto_pdf,
-                    "tinha_rs": tinha_rs,
                     "caixa_original": caixa_original,
                     "fonte": escolher_fonte_pdf(
                         preco["fonte_original"], preco["flags"]
@@ -581,26 +576,36 @@ def atualizar_pdf_mantendo_layout(
 
         for item in substituicoes:
             caixa = item["caixa_original"]
+
+            # No modo horizontal o valor fica 1,5x maior (leitura facilitada).
             tamanho = item["tamanho"] * (1.5 if aumentar_preco else 1.0)
 
-            # Sempre alinhado à direita, na borda do preço original
-            # (e não no limite estimado da coluna, que era curto demais).
-            if item["tinha_rs"]:
-                x_min = caixa.x0 - 2
+            if aumentar_preco:
+                # Alinhado à direita, como no original; se não couber na
+                # coluna, a fonte diminui em vez de cortar o último dígito.
+                inserir_preco(
+                    pagina,
+                    item["texto_novo"],
+                    item["fonte"],
+                    tamanho,
+                    item["cor"],
+                    baseline_y=item["baseline_y"],
+                    x_min=item["x_esquerda_coluna"],
+                    x_max=min(caixa.x1 + 4, item["x_direita_coluna"] - 2),
+                    alinhar="dir",
+                )
             else:
-                x_min = item["x_esquerda_coluna"] if aumentar_preco else caixa.x0 - 15
-
-            inserir_preco(
-                pagina,
-                item["texto_pdf"],
-                item["fonte"],
-                tamanho,
-                item["cor"],
-                baseline_y=item["baseline_y"],
-                x_min=x_min,
-                x_max=caixa.x1 + (4 if aumentar_preco else 0),
-                alinhar="dir",
-            )
+                inserir_preco(
+                    pagina,
+                    item["texto_novo"],
+                    item["fonte"],
+                    tamanho,
+                    item["cor"],
+                    baseline_y=item["baseline_y"],
+                    x_min=caixa.x0,
+                    x_max=item["x_direita_coluna"] - 1,
+                    alinhar="esq",
+                )
 
             conferencias.append(
                 {
