@@ -194,10 +194,10 @@ def localizar_cabecalhos_tabelas(pagina):
             for span in linha.get("spans", []):
                 texto = span.get("text", "").strip()
                 correspondencia = re.fullmatch(
-                    r"TAB\s*([123])", texto, re.IGNORECASE
+                    r"TAB\s*([123])|CIF", texto, re.IGNORECASE
                 )
                 if correspondencia:
-                    numero = int(correspondencia.group(1))
+                    numero = int(correspondencia.group(1)) if correspondencia.group(1) else 1
                     x0, _, x1, _ = span["bbox"]
                     centros[numero] = (x0 + x1) / 2
 
@@ -504,6 +504,7 @@ def atualizar_pdf_mantendo_layout(
     deixar_fundo_branco=True,
     colunas_remover=(),
     formato_saida="Manter layout original",
+    colunas_precos=(1,),
 ):
     documento = pymupdf.open(
         stream=arquivo_pdf,
@@ -522,7 +523,7 @@ def atualizar_pdf_mantendo_layout(
         centros = localizar_cabecalhos_tabelas(pagina)
 
         precos_pagina = localizar_precos_na_pagina(
-            pagina, colunas_precos=(1,), centros=centros
+            pagina, colunas_precos=tuple(colunas_precos), centros=centros
         )
         substituicoes = []
 
@@ -538,6 +539,9 @@ def atualizar_pdf_mantendo_layout(
                 continue
 
             texto_novo = formatar_preco_brasileiro(novo_valor)
+            tinha_rs = "R$" in texto_original.upper()
+            # Se o "R$" é um texto separado no PDF, escreve só o número.
+            texto_pdf = texto_novo if tinha_rs else texto_novo.replace("R$ ", "")
             caixa_original = preco["rect"]
 
             pagina.add_redact_annot(
@@ -547,13 +551,15 @@ def atualizar_pdf_mantendo_layout(
                     caixa_original.x1 + 1.5,
                     caixa_original.y1 + 1.0,
                 ),
-                fill=(1, 1, 1),
+                fill=False,  # não pinta de branco: mantém o fundo cinza
             )
 
             substituicoes.append(
                 {
                     "texto_original": texto_original,
                     "texto_novo": texto_novo,
+                    "texto_pdf": texto_pdf,
+                    "tinha_rs": tinha_rs,
                     "caixa_original": caixa_original,
                     "fonte": escolher_fonte_pdf(
                         preco["fonte_original"], preco["flags"]
@@ -575,36 +581,26 @@ def atualizar_pdf_mantendo_layout(
 
         for item in substituicoes:
             caixa = item["caixa_original"]
-
-            # No modo horizontal o valor fica 1,5x maior (leitura facilitada).
             tamanho = item["tamanho"] * (1.5 if aumentar_preco else 1.0)
 
-            if aumentar_preco:
-                # Alinhado à direita, como no original; se não couber na
-                # coluna, a fonte diminui em vez de cortar o último dígito.
-                inserir_preco(
-                    pagina,
-                    item["texto_novo"],
-                    item["fonte"],
-                    tamanho,
-                    item["cor"],
-                    baseline_y=item["baseline_y"],
-                    x_min=item["x_esquerda_coluna"],
-                    x_max=min(caixa.x1 + 4, item["x_direita_coluna"] - 2),
-                    alinhar="dir",
-                )
+            # Sempre alinhado à direita, na borda do preço original
+            # (e não no limite estimado da coluna, que era curto demais).
+            if item["tinha_rs"]:
+                x_min = caixa.x0 - 2
             else:
-                inserir_preco(
-                    pagina,
-                    item["texto_novo"],
-                    item["fonte"],
-                    tamanho,
-                    item["cor"],
-                    baseline_y=item["baseline_y"],
-                    x_min=caixa.x0,
-                    x_max=item["x_direita_coluna"] - 1,
-                    alinhar="esq",
-                )
+                x_min = item["x_esquerda_coluna"] if aumentar_preco else caixa.x0 - 15
+
+            inserir_preco(
+                pagina,
+                item["texto_pdf"],
+                item["fonte"],
+                tamanho,
+                item["cor"],
+                baseline_y=item["baseline_y"],
+                x_min=x_min,
+                x_max=caixa.x1 + (4 if aumentar_preco else 0),
+                alinhar="dir",
+            )
 
             conferencias.append(
                 {
@@ -710,6 +706,26 @@ def parece_preco_excel(valor):
     return bool(re.match(padrao, valor))
 
 
+
+
+def detectar_colunas_precos_excel(planilha, limite_amostra=500):
+    """Identifica colunas com maior concentração de valores que parecem preços."""
+    pontuacao = {}
+    for numero_coluna in range(1, planilha.max_column + 1):
+        encontrados = 0
+        for numero_linha in range(1, min(planilha.max_row, limite_amostra) + 1):
+            valor = planilha.cell(numero_linha, numero_coluna).value
+            if valor is None or e_formula(valor):
+                continue
+            if planilha.cell(numero_linha, numero_coluna).is_date:
+                continue
+            if parece_preco_excel(valor):
+                encontrados += 1
+        if encontrados:
+            pontuacao[numero_coluna] = encontrados
+    return pontuacao
+
+
 def e_formula(valor):
     return isinstance(valor, str) and valor.startswith("=")
 
@@ -762,12 +778,6 @@ def atualizar_excel(
 
                 if valor_original is None:
                     continue
-
-                # No modo de todas as abas, esta planilha usa preços em texto.
-                # Ignora números soltos (como datas/identificadores no cabeçalho).
-                if nome_aba is None and not isinstance(valor_original, str):
-                    if valor_original.__class__.__name__ != "CellRichText":
-                        continue
 
                 # Evita multiplicar datas que ficam na mesma coluna dos preços.
                 if celula.is_date:
@@ -1132,15 +1142,41 @@ if extensao == ".pdf":
                 "para caberem vários produtos por página, em vez de um produto por folha."
             )
 
+        # Detecta cabeçalhos de preço disponíveis no documento (TAB 1/2/3 ou CIF).
+        documento_detect = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
+        colunas_detectadas = set()
+        for pagina_detect in documento_detect:
+            colunas_detectadas.update(localizar_cabecalhos_tabelas(pagina_detect).keys())
+        documento_detect.close()
+        if not colunas_detectadas:
+            st.warning("Não identifiquei cabeçalhos TAB 1/2/3 ou CIF. Não é seguro atualizar automaticamente este PDF.")
+            st.stop()
+
+        nomes_colunas_pdf = {1: "TAB 1 / CIF", 2: "TAB 2", 3: "TAB 3"}
+        opcoes_colunas_pdf = sorted(colunas_detectadas)
+        selecionadas_pdf = st.multiselect(
+            "Coluna(s) que contêm os preços que deseja alterar",
+            options=opcoes_colunas_pdf,
+            default=[opcoes_colunas_pdf[0]],
+            format_func=lambda n: nomes_colunas_pdf.get(n, "Coluna " + str(n)),
+            help="O aplicativo identifica os cabeçalhos existentes. Selecione uma ou mais colunas de preço."
+        )
+        if not selecionadas_pdf:
+            st.warning("Selecione pelo menos uma coluna de preços.")
+            st.stop()
+
         st.markdown("**Colunas que deseja remover do PDF**")
-        st.caption("A TAB 1 continuará sendo multiplicada. As colunas finais removidas também serão recortadas da página.")
-        remover_tab2 = st.checkbox("Remover TAB 2", value=True, key="remover_tab2_pdf")
-        remover_tab3 = st.checkbox("Remover TAB 3", value=True, key="remover_tab3_pdf")
+        st.caption("Só é possível remover colunas que não foram selecionadas para atualização.")
         colunas_remover = []
-        if remover_tab2:
-            colunas_remover.append(2)
-        if remover_tab3:
-            colunas_remover.append(3)
+        for numero_coluna in opcoes_colunas_pdf:
+            if numero_coluna in selecionadas_pdf:
+                continue
+            if st.checkbox(
+                "Remover " + nomes_colunas_pdf.get(numero_coluna, "Coluna " + str(numero_coluna)),
+                value=(numero_coluna in (2, 3)),
+                key="remover_coluna_pdf_" + str(numero_coluna),
+            ):
+                colunas_remover.append(numero_coluna)
 
         if st.button(
             "Gerar PDF com preços atualizados",
@@ -1154,6 +1190,7 @@ if extensao == ".pdf":
                         deixar_fundo_branco=deixar_fundo_branco,
                         colunas_remover=colunas_remover,
                         formato_saida=formato_saida,
+                        colunas_precos=selecionadas_pdf,
                     )
 
                 st.session_state["res_pdf"] = {
@@ -1161,6 +1198,7 @@ if extensao == ".pdf":
                     "pdf": resultado,
                     "conferencias": conferencias,
                     "colunas": list(colunas_remover),
+                    "colunas_precos": list(selecionadas_pdf),
                     "nome_saida": Path(nome_arquivo).stem + "_precos_atualizados.pdf",
                 }
 
@@ -1193,7 +1231,9 @@ if extensao == ".pdf":
                 st.success(
                     "PDF pronto. "
                     + str(len(res_pdf["conferencias"]))
-                    + " preço(s) da TAB 1 atualizado(s)."
+                    + " preço(s) atualizado(s) nas colunas "
+                    + ", ".join(nomes_colunas_pdf.get(c, str(c)) for c in res_pdf["colunas_precos"])
+                    + "."
                     + colunas_txt
                 )
 
@@ -1281,25 +1321,44 @@ elif extensao == ".xlsx":
         )
 
         atualizar_tudo = st.checkbox(
-            "Atualizar todas as abas e todas as colunas de preços (E até I)",
+            "Analisar todas as abas do arquivo",
             value=True,
-            help=(
-                "Ideal para tabelas como a DUE DECOR: processa todas as abas "
-                "e as colunas de preços de uma só vez."
-            ),
+            help="O aplicativo procura valores com formato de preço em cada aba e sugere as colunas encontradas."
         )
 
         if atualizar_tudo:
             nome_aba = None
             linha_inicio = 1
-            numeros_colunas = [5, 6, 7, 8, 9]
-            letras_colunas_selecionadas = ["E", "F", "G", "H", "I"]
             planilhas_previa = workbook_preview.worksheets
-            st.caption(
-                "Serão processadas todas as "
-                + str(len(planilhas_previa))
-                + " abas, nas colunas E, F, G, H e I."
+            pontuacao_total = {}
+            for aba_detect in planilhas_previa:
+                for numero_coluna, quantidade in detectar_colunas_precos_excel(aba_detect).items():
+                    pontuacao_total[numero_coluna] = pontuacao_total.get(numero_coluna, 0) + quantidade
+            if not pontuacao_total:
+                st.warning("Nenhuma coluna com valores reconhecíveis como preços foi identificada.")
+                st.stop()
+            letras_detectadas = [get_column_letter(n) for n in sorted(pontuacao_total)]
+            st.write("Colunas identificadas automaticamente (quantidade de possíveis preços em todas as abas):")
+            st.dataframe(pd.DataFrame([
+                {"Coluna": get_column_letter(n), "Possíveis preços": q}
+                for n, q in sorted(pontuacao_total.items())
+            ]), hide_index=True, use_container_width=True)
+            letras_colunas_selecionadas = st.multiselect(
+                "Selecione as colunas que deseja alterar em todas as abas",
+                options=letras_detectadas,
+                default=letras_detectadas,
+                help="A seleção será aplicada às mesmas letras de coluna em todas as abas."
             )
+            numeros_colunas = []
+            for letra in letras_colunas_selecionadas:
+                n = 0
+                for caractere in letra:
+                    n = n * 26 + ord(caractere) - ord("A") + 1
+                numeros_colunas.append(n)
+            if not numeros_colunas:
+                st.warning("Selecione pelo menos uma coluna.")
+                st.stop()
+            st.caption("Serão analisadas " + str(len(planilhas_previa)) + " abas. A detecção é uma sugestão; confira a prévia antes de gerar.")
         else:
             nome_aba = st.selectbox(
                 "1. Escolha a aba",
@@ -1326,10 +1385,14 @@ elif extensao == ".xlsx":
                     planilha_preview.max_column + 1,
                 )
             ]
+            detectadas_aba = detectar_colunas_precos_excel(planilha_preview)
+            sugestoes_aba = [get_column_letter(n) for n in detectadas_aba]
+            if sugestoes_aba:
+                st.caption("Colunas com possíveis preços identificadas automaticamente: " + ", ".join(sugestoes_aba))
             letras_colunas_selecionadas = st.multiselect(
                 "3. Escolha as colunas que deseja alterar",
                 letras_colunas,
-                default=(["E"] if "E" in letras_colunas else []),
+                default=sugestoes_aba,
             )
 
             if not letras_colunas_selecionadas:
