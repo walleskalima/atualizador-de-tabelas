@@ -1,0 +1,12 @@
+# Cores no estilo do grupo Estudio Finest / Dress Móveis:
+# grafite e branco, com um toque de madeira como destaque.
+[theme]
+base = "light"
+primaryColor = "#8A5A3B"
+backgroundColor = "#FAF8F5"
+secondaryBackgroundColor = "#EFE9E1"
+textColor = "#2B2B2B"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"

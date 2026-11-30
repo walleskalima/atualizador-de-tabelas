@@ -19,14 +19,9 @@ from pdf_para_excel import converter_pdf_para_excel
 # ==========================================================
 
 st.set_page_config(
-    page_title="Atualizador de Preços",
-    page_icon="💰",
-    layout="wide",
-)
-
-st.title("💰 Atualizador de Preços")
-st.caption(
-    "PDF → PDF, PDF → Excel e Excel → Excel."
+    page_title="Dress Móveis · Reajuste de preços",
+    page_icon="🪑",
+    layout="centered",
 )
 
 # ==========================================================
@@ -685,7 +680,9 @@ def calcular_novo_valor_excel(valor_original, multiplicador):
     return novo_valor
 
 
-def detectar_colunas_precos_excel(planilha, limite_amostra=500):
+def detectar_colunas_precos_excel(planilha, limite_amostra=20000):
+    # Limite alto: em tabelas longas, colunas de preço que só aparecem
+    # depois da linha 500 ficavam de fora.
     """Identifica colunas com maior concentração de valores que parecem preços."""
     pontuacao = {}
     for numero_coluna in range(1, planilha.max_column + 1):
@@ -809,27 +806,156 @@ def atualizar_excel(
 # ==========================================================
 # INTERFACE PRINCIPAL
 # ==========================================================
+# Pensada para quem não lida com tecnologia: passos numerados, letra
+# grande, botões grandes, linguagem simples e tudo já configurado.
+# As opções técnicas ficam em "Mais opções", fechado.
 
 MIME_XLSX = (
     "application/vnd.openxmlformats-officedocument."
     "spreadsheetml.sheet"
 )
 
-arquivo = st.file_uploader(
-    "Envie um arquivo PDF ou Excel",
-    type=["pdf", "xlsx"],
+ESTILO = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Raleway:wght@500;700;800&display=swap');
+
+html, body, [class*="css"] { font-size: 18px; }
+.block-container { max-width: 860px; padding-top: 2rem; padding-bottom: 4rem; }
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"] { display: none !important; }
+
+/* Cabeçalho com o nome da loja */
+.dress-topo { text-align: center; padding: 1.6rem 1rem 1.4rem; margin-bottom: 1.8rem;
+  background: #2E2E2E; border-radius: 14px; color: #FFFFFF; }
+.dress-marca { font-family: 'Raleway', sans-serif; font-weight: 800; font-size: 2.3rem;
+  letter-spacing: .32em; line-height: 1.1; margin-right: -.32em; }
+.dress-linha { width: 64px; height: 3px; background: #B88A5E; margin: .7rem auto .6rem; border-radius: 2px; }
+.dress-sub { font-family: 'Raleway', sans-serif; font-weight: 500; font-size: 1.05rem;
+  letter-spacing: .08em; color: #E9E2D8; }
+
+/* Passos numerados */
+.dress-passo { display: flex; align-items: center; gap: .8rem; margin: 2.2rem 0 .6rem; }
+.dress-numero { flex: none; width: 2.4rem; height: 2.4rem; border-radius: 50%;
+  background: #8A5A3B; color: #FFFFFF; font-weight: 700; font-size: 1.2rem;
+  display: flex; align-items: center; justify-content: center; }
+.dress-titulo { font-family: 'Raleway', sans-serif; font-weight: 700; font-size: 1.45rem; color: #2B2B2B; }
+.dress-dica { color: #5F5A54; font-size: 1.02rem; margin: -.2rem 0 .8rem 3.2rem; }
+.dress-exemplo { background: #FFFFFF; border: 1px solid #E2D9CE; border-radius: 10px;
+  padding: .9rem 1.1rem; font-size: 1.1rem; margin-top: .4rem; }
+.dress-exemplo b { color: #8A5A3B; }
+.dress-pronto { background: #EEF6EE; border: 2px solid #5E9B63; border-radius: 12px;
+  padding: 1.1rem 1.3rem; font-size: 1.3rem; font-weight: 600; color: #24502A; margin: .6rem 0 1rem; }
+
+/* Rótulos e campos maiores */
+[data-testid="stWidgetLabel"] p { font-size: 1.1rem !important; font-weight: 600; }
+[data-testid="stNumberInput"] input { font-size: 1.35rem !important; height: 3.2rem; }
+[data-testid="stFileUploaderDropzone"] { padding: 2rem 1.2rem; border: 2px dashed #B88A5E;
+  background: #FFFFFF; border-radius: 12px; }
+[data-testid="stFileUploaderDropzone"] button { font-size: 1.05rem; padding: .6rem 1.2rem; }
+/* Esconde o texto em inglês ("200MB per file") */
+[data-testid="stFileUploaderDropzoneInstructions"] { display: none !important; }
+
+/* Escolhas em formato de cartão grande */
+[data-testid="stRadio"] [role="radiogroup"] { gap: .7rem; }
+[data-testid="stRadio"], [data-testid="stRadioGroup"], [data-testid="stRadioGroup"] > div { width: 100%; }
+[data-testid="stRadioOption"] { background: #FFFFFF; border: 2px solid #E2D9CE; box-sizing: border-box;
+  border-radius: 12px; padding: 1rem 1.1rem; width: 100%; margin: 0 0 .6rem 0; cursor: pointer; }
+[data-testid="stRadioOption"][data-selected="true"] { border-color: #8A5A3B; background: #F7F0E8; }
+[data-testid="stRadioOption"] p { font-size: 1.15rem !important; }
+[data-testid="stExpander"] { margin-top: 1rem; }
+
+/* Botões grandes */
+.stButton > button, [data-testid="stDownloadButton"] > button {
+  min-height: 3.6rem; font-size: 1.25rem !important; font-weight: 700; border-radius: 12px; }
+.stButton > button p, [data-testid="stDownloadButton"] > button p { font-size: 1.25rem !important; }
+
+[data-testid="stExpander"] summary p { font-size: 1.05rem !important; }
+</style>
+"""
+
+st.markdown(ESTILO, unsafe_allow_html=True)
+st.markdown(
+    """
+    <div class="dress-topo">
+      <div class="dress-marca">DRESS MÓVEIS</div>
+      <div class="dress-linha"></div>
+      <div class="dress-sub">Reajuste de tabelas de preço</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-multiplicador = st.number_input(
-    "Multiplicador de preço",
-    min_value=0.000001,
-    value=2.383949988,
-    step=0.000001,
-    format="%.9f",
+
+def passo(numero, titulo, dica=None):
+    st.markdown(
+        f'<div class="dress-passo"><div class="dress-numero">{numero}</div>'
+        f'<div class="dress-titulo">{titulo}</div></div>'
+        + (f'<div class="dress-dica">{dica}</div>' if dica else ""),
+        unsafe_allow_html=True,
+    )
+
+
+def erro_amigavel(mensagem, erro):
+    st.error(mensagem)
+    with st.expander("Detalhes para quem dá suporte"):
+        st.code(f"{type(erro).__name__}: {erro}")
+
+
+def miniatura_pdf(pdf_bytes):
+    """Imagem da primeira página, para a pessoa ver que deu certo."""
+    documento = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    imagem = documento[0].get_pixmap(matrix=pymupdf.Matrix(0.9, 0.9), alpha=False).tobytes("png")
+    documento.close()
+    return imagem
+
+
+def reais(valor):
+    return formatar_preco_brasileiro(valor)
+
+
+def escolher_colunas_preco(pdf_bytes, colunas_documento):
+    """Escolha das colunas de preço (dentro de "Mais opções").
+
+    Todas as colunas do documento aparecem, com quantos preços cada uma
+    tem, e a de mais preços já vem marcada. Retorna os nomes escolhidos,
+    ou [] se o PDF não tiver colunas reconhecíveis.
+    """
+    documento_detect = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    colunas_busca = colunas_de_preco(documento_detect, colunas_documento)
+    precos_por_coluna = contar_precos_por_coluna(documento_detect, colunas_busca)
+    documento_detect.close()
+    if not colunas_busca:
+        st.caption("Não encontrei as colunas desta tabela para procurar os preços.")
+        return []
+
+    opcoes = [c["nome"] for c in colunas_busca]
+    mais_precos = max(opcoes, key=lambda n: precos_por_coluna[n])
+    selecionadas = st.multiselect(
+        "Coluna onde estão os preços",
+        options=opcoes,
+        default=[mais_precos] if precos_por_coluna[mais_precos] else [],
+        format_func=lambda n: f"{n} ({precos_por_coluna[n]} preço(s))",
+        help="Já vem marcada a coluna com mais preços. Ao lado de cada coluna aparece quantos preços ela tem.",
+        key="colunas_precos_pdf",
+    )
+    return [n for n in opcoes if n in selecionadas]
+
+
+# ----------------------------------------------------------
+# Passo 1: arquivo
+# ----------------------------------------------------------
+
+passo(
+    1, "Envie a tabela de preços",
+    "Clique no botão do quadro abaixo e escolha o arquivo (PDF ou Excel), "
+    "ou arraste o arquivo para dentro do quadro.",
+)
+arquivo = st.file_uploader(
+    "Arquivo da tabela (PDF ou Excel)",
+    type=["pdf", "xlsx"],
+    label_visibility="collapsed",
 )
 
 if arquivo is None:
-    st.info("Envie um arquivo para começar.")
     st.stop()
 
 nome_arquivo = arquivo.name
@@ -838,595 +964,330 @@ conteudo_arquivo = arquivo.getvalue()
 # Identifica o arquivo pelo conteúdo, não só pelo nome.
 id_arquivo = hashlib.sha256(conteudo_arquivo).hexdigest()
 
+OPC_PDF = "📄  Tabela em PDF com os preços novos"
+OPC_EXCEL = "📊  Planilha do Excel com os preços novos"
+OPC_EXCEL_ORIGINAL = "📊  Planilha do Excel com os preços de hoje (sem reajuste)"
 
-def mostrar_aviso_resultado_desatualizado():
-    st.info(
-        "As opções mudaram desde a última geração. "
-        "Clique no botão para gerar de novo com as opções atuais."
-    )
+# ----------------------------------------------------------
+# Passo 2: o que receber
+# ----------------------------------------------------------
 
-
-def escolher_colunas_preco(pdf_bytes, colunas_documento):
-    """Mostra a escolha das colunas de preço e retorna os nomes escolhidos.
-
-    Todas as colunas do documento aparecem, com quantos preços cada uma tem.
-    Para a tela se não houver colunas ou nada for escolhido.
-    """
-    documento_detect = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    colunas_busca = colunas_de_preco(documento_detect, colunas_documento)
-    precos_por_coluna = contar_precos_por_coluna(documento_detect, colunas_busca)
-    documento_detect.close()
-    if not colunas_busca:
-        st.warning(
-            "Não identifiquei as colunas deste PDF (nem um cabeçalho como "
-            "PRODUTOS / CORES / CIF, nem TAB 1/2/3). Não é seguro atualizar "
-            "automaticamente."
-        )
-        st.stop()
-
-    opcoes = [c["nome"] for c in colunas_busca]
-    # Sugere a coluna com mais preços.
-    mais_precos = max(opcoes, key=lambda n: precos_por_coluna[n])
-    selecionadas = st.multiselect(
-        "Coluna(s) que contêm os preços que deseja alterar",
-        options=opcoes,
-        default=[mais_precos] if precos_por_coluna[mais_precos] else [],
-        format_func=lambda n: f"{n} ({precos_por_coluna[n]} preço(s))",
-        help=(
-            "Todas as colunas do documento aparecem aqui, com a quantidade "
-            "de preços encontrados em cada uma. Escolha uma ou mais."
-        ),
-        key="colunas_precos_pdf",
-    )
-    if not selecionadas:
-        st.warning("Selecione pelo menos uma coluna de preços.")
-        st.stop()
-    return [n for n in opcoes if n in selecionadas]
-
-
-# ==========================================================
-# TELA PDF
-# ==========================================================
-
+passo(2, "O que você quer receber?")
 if extensao == ".pdf":
-    st.subheader("PDF")
-
-    modo_pdf = st.radio(
-        "O que deseja gerar?",
-        [
-            "PDF com preços atualizados",
-            "Excel convertido do PDF",
-        ],
+    escolha = st.radio(
+        "O que você quer receber?",
+        [OPC_PDF, OPC_EXCEL, OPC_EXCEL_ORIGINAL],
+        label_visibility="collapsed",
+        key="escolha_saida",
+    )
+else:
+    escolha = OPC_EXCEL
+    st.markdown(
+        '<div class="dress-exemplo">📊 Você vai receber <b>a mesma planilha</b> com os preços novos.</div>',
+        unsafe_allow_html=True,
     )
 
-    # Colunas do documento (pela linha de cabeçalho, ex.: PRODUTOS,
-    # DIMENSÕES, CORES, CIF), para escolher quais aparecem no resultado.
-    documento_colunas = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
-    colunas_documento = detectar_colunas(documento_colunas)
-    documento_colunas.close()
+reajustar = escolha != OPC_EXCEL_ORIGINAL
 
-    st.markdown("**Colunas do arquivo final**")
-    if colunas_documento:
-        nomes_colunas_documento = [c["nome"] for c in colunas_documento]
-        colunas_manter = st.multiselect(
-            "Escolha as colunas que devem aparecer",
-            options=nomes_colunas_documento,
-            # Por padrão as tabelas TAB 2 e TAB 3 saem, como antes.
-            default=[
-                n for n in nomes_colunas_documento
-                if not re.fullmatch(r"TAB\s*[23]", n, re.IGNORECASE)
-            ],
-            help="As colunas que você tirar somem e as da direita encostam nas da esquerda.",
-            key="colunas_manter_pdf",
-        )
-        if not colunas_manter:
-            st.warning("Selecione pelo menos uma coluna.")
-            st.stop()
-        # Mantém a ordem do documento.
-        colunas_manter = [n for n in nomes_colunas_documento if n in colunas_manter]
-    else:
-        colunas_manter = None
-        st.caption(
-            "Não identifiquei uma linha de cabeçalho com os nomes das colunas; "
-            "o arquivo sai com todas as colunas."
-        )
+# ----------------------------------------------------------
+# Passo 3: reajuste
+# ----------------------------------------------------------
 
-    if modo_pdf == "PDF com preços atualizados":
-        deixar_fundo_branco = st.checkbox(
-            "Adicionar fundo branco atrás dos elementos",
-            value=True,
-        )
+numero_passo = 3
+multiplicador = 1.0
+if reajustar:
+    passo(numero_passo, "Confira o reajuste", "Só mude este número se o reajuste for outro.")
+    multiplicador = st.number_input(
+        "Multiplicar os preços por",
+        min_value=0.000001,
+        value=2.383949988,
+        step=0.01,
+        format="%.9f",
+        key="multiplicador",
+    )
+    exemplo = arredondar_sempre_para_cima(Decimal("100") * Decimal(str(multiplicador)))
+    st.markdown(
+        f'<div class="dress-exemplo">Exemplo: um produto de <b>R$ 100,00</b> '
+        f'vai passar a custar <b>{reais(exemplo)}</b> '
+        f'(o valor é sempre arredondado para cima, sem centavos).</div>',
+        unsafe_allow_html=True,
+    )
+    numero_passo += 1
 
-        st.markdown("**Formato do PDF final**")
-        formato_saida = st.radio(
-            "Escolha como deseja organizar o catálogo para impressão:",
-            [
-                "Manter layout original",
-                "A4 horizontal + letras maiores",
-            ],
-            index=1,
-            help=(
-                "A opção horizontal divide o conteúdo em blocos maiores em folhas A4 horizontais, "
-                "para aproveitar melhor a largura e facilitar a leitura. Ela pode gerar mais páginas."
-            ),
-            key="formato_saida_pdf",
-        )
-        if formato_saida == "A4 horizontal + letras maiores":
-            st.caption(
-                "O catálogo será reorganizado em A4 horizontal. O conteúdo é dividido em blocos "
-                "para caberem vários produtos por página, em vez de um produto por folha."
+# ----------------------------------------------------------
+# Mais opções (fechado): colunas, formato, planilha
+# ----------------------------------------------------------
+
+colunas_documento = []
+colunas_manter = None
+colunas_precos = []
+formato_saida = "A4 horizontal + letras maiores"
+deixar_fundo_branco = True
+config_excel = None
+
+with st.expander("⚙️  Mais opções (normalmente não precisa mexer)"):
+    if extensao == ".pdf":
+        documento_colunas = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
+        colunas_documento = detectar_colunas(documento_colunas)
+        documento_colunas.close()
+
+        if colunas_documento:
+            nomes_colunas_documento = [c["nome"] for c in colunas_documento]
+            escolhidas = st.multiselect(
+                "Colunas que aparecem no arquivo",
+                options=nomes_colunas_documento,
+                # Por padrão as tabelas TAB 2 e TAB 3 saem, como antes.
+                default=[
+                    n for n in nomes_colunas_documento
+                    if not re.fullmatch(r"TAB\s*[23]", n, re.IGNORECASE)
+                ],
+                help="Tire uma coluna para ela não aparecer; as da direita encostam nas da esquerda.",
+                key="colunas_manter_pdf",
             )
+            colunas_manter = [n for n in nomes_colunas_documento if n in escolhidas]
+        else:
+            st.caption("Não encontrei os nomes das colunas desta tabela; o arquivo sai com todas.")
 
-        selecionadas_pdf = escolher_colunas_preco(conteudo_arquivo, colunas_documento)
+        if reajustar:
+            colunas_precos = escolher_colunas_preco(conteudo_arquivo, colunas_documento)
 
-        colunas_removidas = (
-            [n for n in nomes_colunas_documento if n not in colunas_manter]
-            if colunas_documento else []
+        if escolha == OPC_PDF:
+            formato_saida = st.radio(
+                "Formato do PDF",
+                ["A4 horizontal + letras maiores", "Manter layout original"],
+                help="A4 horizontal deixa as letras maiores para imprimir; pode gerar mais páginas.",
+                key="formato_saida_pdf",
+            )
+            deixar_fundo_branco = st.checkbox(
+                "Fundo branco atrás dos elementos", value=True, key="fundo_branco"
+            )
+    else:
+        try:
+            workbook_preview = load_workbook(
+                io.BytesIO(conteudo_arquivo), data_only=False,
+                keep_links=True, rich_text=True,
+            )
+        except Exception as erro:
+            erro_amigavel("Não consegui abrir esta planilha. Confira se é um arquivo do Excel (.xlsx).", erro)
+            st.stop()
+
+        st.caption(
+            "Células com fórmula (ex.: =E80/3) ficam como estão. "
+            "Gráficos e alguns formatos especiais podem se perder."
         )
-
-        # Tudo que muda o PDF gerado. Se algo mudar, o resultado antigo
-        # deixa de ser oferecido para download.
-        parametros_pdf = (
-            id_arquivo,
-            multiplicador,
-            deixar_fundo_branco,
-            tuple(colunas_manter or ()),
-            formato_saida,
-            tuple(selecionadas_pdf),
+        todas_abas = st.checkbox(
+            "Procurar preços em todas as abas", value=True, key="todas_abas",
         )
+        if todas_abas:
+            nome_aba, linha_inicio = None, 1
+            planilhas_previa = workbook_preview.worksheets
+            pontuacao = {}
+            for aba in planilhas_previa:
+                for n, q in detectar_colunas_precos_excel(aba).items():
+                    pontuacao[n] = pontuacao.get(n, 0) + q
+            letras_opcoes = [get_column_letter(n) for n in sorted(pontuacao)]
+            letras = st.multiselect(
+                "Colunas com preços (em todas as abas)",
+                options=letras_opcoes,
+                default=letras_opcoes,
+                format_func=lambda l: f"{l} ({pontuacao[column_index_from_string(l)]} preço(s))",
+                key="colunas_excel_todas",
+            )
+        else:
+            nome_aba = st.selectbox("Aba", workbook_preview.sheetnames, key="aba_excel")
+            planilha_preview = workbook_preview[nome_aba]
+            linha_inicio = st.number_input(
+                "Linha onde começam os preços", min_value=1,
+                max_value=max(1, planilha_preview.max_row), value=1, step=1,
+                help="Exemplo: se o primeiro preço estiver em E5, informe 5.",
+                key="linha_inicio_excel",
+            )
+            sugestoes = [get_column_letter(n) for n in detectar_colunas_precos_excel(planilha_preview)]
+            letras = st.multiselect(
+                "Colunas com preços",
+                [get_column_letter(n) for n in range(1, planilha_preview.max_column + 1)],
+                default=sugestoes,
+                key="colunas_excel_aba",
+            )
+            planilhas_previa = [planilha_preview]
 
-        if st.button(
-            "Gerar PDF com preços atualizados",
-            type="primary",
-        ):
-            try:
-                with st.spinner("Atualizando preços no PDF..."):
-                    resultado, conferencias = atualizar_pdf_mantendo_layout(
+        numeros_colunas = [column_index_from_string(l) for l in letras]
+        config_excel = (nome_aba, linha_inicio, numeros_colunas)
+
+        # Prévia com a mesma regra da geração (só as primeiras linhas).
+        LINHAS_PREVIA = 10
+        dados_previa = []
+        for planilha_atual in planilhas_previa:
+            for letra, numero_coluna in zip(letras, numeros_colunas):
+                for numero_linha in range(
+                    linha_inicio, min(planilha_atual.max_row + 1, linha_inicio + LINHAS_PREVIA)
+                ):
+                    celula = planilha_atual.cell(numero_linha, numero_coluna)
+                    valor_original = celula.value
+                    if valor_original is None:
+                        continue
+                    if celula.is_date:
+                        novo = "Não muda (data)"
+                    elif e_formula(valor_original):
+                        novo = str(valor_original) + " (fórmula mantida)"
+                    else:
+                        novo = calcular_novo_valor_excel(valor_original, multiplicador)
+                        novo = "Não muda" if novo is None else novo
+                    dados_previa.append({
+                        "Aba": planilha_atual.title,
+                        "Célula": letra + str(numero_linha),
+                        "Hoje": str(valor_original),
+                        "Novo": str(novo),
+                    })
+        if dados_previa:
+            st.caption(f"Prévia das primeiras {LINHAS_PREVIA} linhas de cada coluna:")
+            st.dataframe(pd.DataFrame(dados_previa), use_container_width=True, hide_index=True)
+
+# ----------------------------------------------------------
+# Último passo: gerar e baixar
+# ----------------------------------------------------------
+
+passo(numero_passo, "Gere e baixe o arquivo")
+
+parametros = (
+    id_arquivo, escolha, multiplicador if reajustar else None,
+    tuple(colunas_manter or ()), tuple(colunas_precos),
+    formato_saida if escolha == OPC_PDF else None,
+    deixar_fundo_branco if escolha == OPC_PDF else None,
+    repr(config_excel),
+)
+
+# Com o arquivo já pronto, o destaque vai para o "Baixar" (logo abaixo),
+# para ninguém clicar em gerar de novo achando que é o de baixar.
+_pronto = (st.session_state.get("resultado") or {}).get("parametros") == parametros
+if st.button(
+    "Gerar de novo" if _pronto else "Gerar arquivo",
+    type="secondary" if _pronto else "primary",
+    use_container_width=True,
+):
+    st.session_state.pop("resultado", None)
+    try:
+        with st.spinner("Preparando o arquivo... pode levar alguns segundos."):
+            conferencias = []
+            miniatura = None
+
+            if extensao == ".pdf":
+                if reajustar and not colunas_precos:
+                    st.warning(
+                        "Não encontrei preços para reajustar nesta tabela. "
+                        "Abra **Mais opções** e confira a coluna onde estão os preços."
+                    )
+                    st.stop()
+
+                if escolha == OPC_PDF:
+                    dados, conferencias = atualizar_pdf_mantendo_layout(
                         arquivo_pdf=conteudo_arquivo,
                         multiplicador=multiplicador,
                         deixar_fundo_branco=deixar_fundo_branco,
                         formato_saida=formato_saida,
-                        colunas_precos=selecionadas_pdf,
+                        colunas_precos=colunas_precos,
                         colunas_documento=colunas_documento,
                         colunas_manter=colunas_manter,
                     )
-
-                st.session_state["res_pdf"] = {
-                    "arquivo": id_arquivo,
-                    "parametros": parametros_pdf,
-                    "pdf": resultado,
-                    "conferencias": conferencias,
-                    "colunas": colunas_removidas,
-                    "colunas_precos": list(selecionadas_pdf),
-                    "nome_saida": Path(nome_arquivo).stem + "_precos_atualizados.pdf",
-                }
-
-            except Exception as erro:
-                st.session_state.pop("res_pdf", None)
-                st.error(
-                    "Não foi possível processar o PDF. "
-                    "Detalhe técnico: " + str(erro)
-                )
-
-        # O resultado fica guardado, então o download não faz ele sumir.
-        res_pdf = st.session_state.get("res_pdf")
-
-        if res_pdf and res_pdf["arquivo"] == id_arquivo and res_pdf["parametros"] != parametros_pdf:
-            mostrar_aviso_resultado_desatualizado()
-        elif res_pdf and res_pdf["arquivo"] == id_arquivo:
-            if not res_pdf["conferencias"]:
-                st.warning(
-                    "Nenhum preço foi identificado na(s) coluna(s) escolhida(s). "
-                    "Confira a escolha acima (a quantidade de preços aparece ao "
-                    "lado de cada coluna). O PDF também pode ser escaneado ou "
-                    "usar outro padrão de preço."
-                )
-            else:
-                colunas_txt = (
-                    " Colunas removidas: "
-                    + ", ".join(res_pdf["colunas"])
-                    + "."
-                    if res_pdf["colunas"]
-                    else " Nenhuma coluna removida."
-                )
-
-                st.success(
-                    "PDF pronto. "
-                    + str(len(res_pdf["conferencias"]))
-                    + " preço(s) atualizado(s) nas colunas "
-                    + ", ".join(res_pdf["colunas_precos"])
-                    + "."
-                    + colunas_txt
-                )
-
-                st.dataframe(
-                    pd.DataFrame(res_pdf["conferencias"]),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                st.download_button(
-                    label="⬇️ Baixar PDF atualizado",
-                    data=res_pdf["pdf"],
-                    file_name=res_pdf["nome_saida"],
-                    mime="application/pdf",
-                )
-
-    elif modo_pdf == "Excel convertido do PDF":
-        multiplicar_antes = st.checkbox(
-            "Multiplicar os preços antes de converter",
-            value=True,
-            help=(
-                "Usa o multiplicador lá de cima e gera o Excel já com os "
-                "preços novos. Desmarque para converter o PDF como está."
-            ),
-            key="multiplicar_antes_excel",
-        )
-        selecionadas_conv = (
-            escolher_colunas_preco(conteudo_arquivo, colunas_documento)
-            if multiplicar_antes else []
-        )
-
-        parametros_conv = (
-            id_arquivo,
-            tuple(colunas_manter or ()),
-            multiplicar_antes,
-            multiplicador if multiplicar_antes else None,
-            tuple(selecionadas_conv),
-        )
-
-        if st.button(
-            "Converter PDF para Excel",
-            type="primary",
-        ):
-            try:
-                conferencias_conv = []
-                with st.spinner("Recriando as páginas no Excel..."):
-                    if multiplicar_antes:
-                        # Mesmo processo do PDF com preços atualizados
-                        # (inclusive a escolha de colunas), no layout original.
-                        pdf_base, conferencias_conv = atualizar_pdf_mantendo_layout(
+                    miniatura = miniatura_pdf(dados)
+                    nome_saida = Path(nome_arquivo).stem + "_precos_novos.pdf"
+                    mime, rotulo = "application/pdf", "⬇️  Baixar a tabela em PDF"
+                else:
+                    if reajustar:
+                        # Mesmo processo do PDF com preços novos, no layout original.
+                        pdf_base, conferencias = atualizar_pdf_mantendo_layout(
                             arquivo_pdf=conteudo_arquivo,
                             multiplicador=multiplicador,
                             deixar_fundo_branco=False,
                             formato_saida="Manter layout original",
-                            colunas_precos=selecionadas_conv,
+                            colunas_precos=colunas_precos,
                             colunas_documento=colunas_documento,
                             colunas_manter=colunas_manter,
                         )
                     elif colunas_documento:
-                        pdf_base = remover_colunas(
-                            conteudo_arquivo, colunas_documento, colunas_manter
-                        )
+                        pdf_base = remover_colunas(conteudo_arquivo, colunas_documento, colunas_manter)
                     else:
                         pdf_base = conteudo_arquivo
-                    resultado, quantidade_paginas, paginas_como_imagem = (
-                        converter_pdf_para_excel(pdf_base)
-                    )
-
-                st.session_state["res_conv"] = {
-                    "arquivo": id_arquivo,
-                    "parametros": parametros_conv,
-                    "xlsx": resultado,
-                    "paginas": quantidade_paginas,
-                    "paginas_como_imagem": paginas_como_imagem,
-                    "multiplicou": multiplicar_antes,
-                    "conferencias": conferencias_conv,
-                    "nome_saida": Path(nome_arquivo).stem + (
-                        "_precos_atualizados.xlsx" if multiplicar_antes
-                        else "_convertido.xlsx"
-                    ),
-                }
-
-            except Exception as erro:
-                st.session_state.pop("res_conv", None)
-                st.error(
-                    "Não foi possível converter o PDF para Excel. "
-                    "Detalhe técnico: " + str(erro)
-                )
-
-        res_conv = st.session_state.get("res_conv")
-
-        if res_conv and res_conv["arquivo"] == id_arquivo and res_conv["parametros"] != parametros_conv:
-            mostrar_aviso_resultado_desatualizado()
-        elif res_conv and res_conv["arquivo"] == id_arquivo:
-            st.success(
-                "Excel pronto. "
-                + str(res_conv["paginas"])
-                + " página(s) recriada(s) com o mesmo layout, todas na mesma aba, "
-                "uma embaixo da outra. "
-                "Os preços viram números e podem ser editados."
-            )
-            if res_conv["paginas_como_imagem"]:
-                st.warning(
-                    "Não foi possível recriar o layout da(s) página(s) "
-                    + ", ".join(str(p) for p in res_conv["paginas_como_imagem"])
-                    + ". Elas foram incluídas como imagem."
-                )
-            if res_conv["multiplicou"]:
-                if res_conv["conferencias"]:
-                    st.info(
-                        str(len(res_conv["conferencias"]))
-                        + " preço(s) multiplicado(s) antes da conversão."
-                    )
-                    st.dataframe(
-                        pd.DataFrame(res_conv["conferencias"]),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                else:
+                    dados, _, _ = converter_pdf_para_excel(pdf_base)
+                    miniatura = miniatura_pdf(pdf_base)
+                    sufixo = "_precos_novos.xlsx" if reajustar else "_planilha.xlsx"
+                    nome_saida = Path(nome_arquivo).stem + sufixo
+                    mime, rotulo = MIME_XLSX, "⬇️  Baixar a planilha do Excel"
+            else:
+                nome_aba, linha_inicio, numeros_colunas = config_excel
+                if not numeros_colunas:
                     st.warning(
-                        "Nenhum preço foi encontrado na(s) coluna(s) escolhida(s); "
-                        "o Excel saiu com os preços originais."
+                        "Não encontrei preços nesta planilha. "
+                        "Abra **Mais opções** e escolha as colunas dos preços."
                     )
-
-            st.download_button(
-                label="⬇️ Baixar Excel convertido",
-                data=res_conv["xlsx"],
-                file_name=res_conv["nome_saida"],
-                mime=MIME_XLSX,
-            )
-
-
-# ==========================================================
-# TELA EXCEL — SEM TÍTULO DE COLUNA
-# ==========================================================
-
-elif extensao == ".xlsx":
-    st.subheader("Excel → Excel")
-
-    st.info(
-        "Não é necessário haver título de coluna. "
-        "Escolha a aba, a primeira linha de valores "
-        "e uma ou mais colunas."
-    )
-
-    st.warning(
-        "Células com fórmula (ex.: =E80/3) são mantidas como estão e "
-        "NÃO são multiplicadas. Se a fórmula aponta para uma coluna que "
-        "você não selecionou, esse preço não será atualizado. "
-        "Gráficos e alguns formatos avançados podem se perder ao salvar."
-    )
-
-    try:
-        workbook_preview = load_workbook(
-            io.BytesIO(conteudo_arquivo),
-            data_only=False,
-            keep_links=True,
-            rich_text=True,
-        )
-
-        atualizar_tudo = st.checkbox(
-            "Analisar todas as abas do arquivo",
-            value=True,
-            help="O aplicativo procura valores com formato de preço em cada aba e sugere as colunas encontradas."
-        )
-
-        if atualizar_tudo:
-            nome_aba = None
-            linha_inicio = 1
-            planilhas_previa = workbook_preview.worksheets
-            pontuacao_total = {}
-            for aba_detect in planilhas_previa:
-                for numero_coluna, quantidade in detectar_colunas_precos_excel(aba_detect).items():
-                    pontuacao_total[numero_coluna] = pontuacao_total.get(numero_coluna, 0) + quantidade
-            if not pontuacao_total:
-                st.warning("Nenhuma coluna com valores reconhecíveis como preços foi identificada.")
-                st.stop()
-            letras_detectadas = [get_column_letter(n) for n in sorted(pontuacao_total)]
-            st.write("Colunas identificadas automaticamente (quantidade de possíveis preços em todas as abas):")
-            st.dataframe(pd.DataFrame([
-                {"Coluna": get_column_letter(n), "Possíveis preços": q}
-                for n, q in sorted(pontuacao_total.items())
-            ]), hide_index=True, use_container_width=True)
-            letras_colunas_selecionadas = st.multiselect(
-                "Selecione as colunas que deseja alterar em todas as abas",
-                options=letras_detectadas,
-                default=letras_detectadas,
-                help="A seleção será aplicada às mesmas letras de coluna em todas as abas."
-            )
-            numeros_colunas = [
-                column_index_from_string(letra)
-                for letra in letras_colunas_selecionadas
-            ]
-            if not numeros_colunas:
-                st.warning("Selecione pelo menos uma coluna.")
-                st.stop()
-            st.caption("Serão analisadas " + str(len(planilhas_previa)) + " abas. A detecção é uma sugestão; confira a prévia antes de gerar.")
-        else:
-            nome_aba = st.selectbox(
-                "1. Escolha a aba",
-                workbook_preview.sheetnames,
-            )
-            planilha_preview = workbook_preview[nome_aba]
-
-            linha_inicio = st.number_input(
-                "2. Linha onde começam os preços",
-                min_value=1,
-                max_value=max(1, planilha_preview.max_row),
-                value=1,
-                step=1,
-                help=(
-                    "Exemplo: se o primeiro preço estiver "
-                    "em E5, informe 5."
-                ),
-            )
-
-            letras_colunas = [
-                get_column_letter(numero_coluna)
-                for numero_coluna in range(
-                    1,
-                    planilha_preview.max_column + 1,
-                )
-            ]
-            detectadas_aba = detectar_colunas_precos_excel(planilha_preview)
-            sugestoes_aba = [get_column_letter(n) for n in detectadas_aba]
-            if sugestoes_aba:
-                st.caption("Colunas com possíveis preços identificadas automaticamente: " + ", ".join(sugestoes_aba))
-            letras_colunas_selecionadas = st.multiselect(
-                "3. Escolha as colunas que deseja alterar",
-                letras_colunas,
-                default=sugestoes_aba,
-            )
-
-            if not letras_colunas_selecionadas:
-                st.warning("Selecione pelo menos uma coluna.")
-                st.stop()
-
-            numeros_colunas = [
-                column_index_from_string(letra)
-                for letra in letras_colunas_selecionadas
-            ]
-
-            planilhas_previa = [planilha_preview]
-
-
-        st.caption(
-            "Colunas selecionadas: "
-            + ", ".join(letras_colunas_selecionadas)
-            + ". Serão analisadas a partir da linha "
-            + str(linha_inicio)
-            + "."
-        )
-
-        # ==================================================
-        # PRÉVIA (mesma regra da geração real, só as primeiras linhas)
-        # ==================================================
-
-        LINHAS_PREVIA = 10
-        dados_previa = []
-
-        for planilha_atual in planilhas_previa:
-            for letra_coluna, numero_coluna in zip(
-                letras_colunas_selecionadas,
-                numeros_colunas,
-            ):
-                for numero_linha in range(
-                    linha_inicio,
-                    min(
-                        planilha_atual.max_row + 1,
-                        linha_inicio + LINHAS_PREVIA,
-                    ),
-                ):
-                    celula_previa = planilha_atual.cell(
-                        numero_linha,
-                        numero_coluna,
-                    )
-                    valor_original = celula_previa.value
-
-                    if valor_original is None:
-                        continue
-
-                    if celula_previa.is_date:
-                        novo_valor = "Não será alterado (data)"
-                    elif e_formula(valor_original):
-                        novo_valor = str(valor_original) + " (fórmula mantida)"
-                    else:
-                        novo_valor = calcular_novo_valor_excel(
-                            valor_original, multiplicador
-                        )
-                        if novo_valor is None:
-                            novo_valor = "Não será alterado"
-
-                    dados_previa.append({
-                        "Aba": planilha_atual.title,
-                        "Coluna": letra_coluna,
-                        "Linha": numero_linha,
-                        "Célula": letra_coluna + str(numero_linha),
-                        "Valor original": str(valor_original),
-                        "Novo valor": str(novo_valor),
-                    })
-
-        if dados_previa:
-            st.subheader("Prévia")
-            st.caption(
-                "Mostra só as primeiras " + str(LINHAS_PREVIA)
-                + " linhas de cada coluna. O arquivo gerado processa todas."
-            )
-
-            st.dataframe(
-                pd.DataFrame(dados_previa),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        else:
-            st.warning(
-                "Nenhum valor foi encontrado "
-                "nas colunas selecionadas."
-            )
-
-        # ==================================================
-        # GERAR EXCEL
-        # ==================================================
-
-        parametros_xlsx = (
-            id_arquivo,
-            multiplicador,
-            nome_aba,
-            linha_inicio,
-            tuple(numeros_colunas),
-        )
-
-        if st.button(
-            "Gerar Excel atualizado",
-            type="primary",
-        ):
-            with st.spinner(
-                "Atualizando colunas "
-                + ", ".join(letras_colunas_selecionadas)
-                + "..."
-            ):
-                resultado, conferencias = atualizar_excel(
+                    st.stop()
+                dados, conferencias = atualizar_excel(
                     arquivo_excel=conteudo_arquivo,
                     nome_aba=nome_aba,
                     linha_inicio=linha_inicio,
                     numeros_colunas=numeros_colunas,
                     multiplicador=multiplicador,
                 )
+                conferencias = [c for c in conferencias if c["Tipo"] == "Valor multiplicado"]
+                nome_saida = Path(nome_arquivo).stem + "_precos_novos.xlsx"
+                mime, rotulo = MIME_XLSX, "⬇️  Baixar a planilha do Excel"
 
-            st.session_state["res_xlsx"] = {
-                "arquivo": id_arquivo,
-                "parametros": parametros_xlsx,
-                "xlsx": resultado,
-                "conferencias": conferencias,
-                "nome_saida": Path(nome_arquivo).stem + "_precos_atualizados.xlsx",
-            }
-
-        res_xlsx = st.session_state.get("res_xlsx")
-
-        if res_xlsx and res_xlsx["arquivo"] == id_arquivo and res_xlsx["parametros"] != parametros_xlsx:
-            mostrar_aviso_resultado_desatualizado()
-        elif res_xlsx and res_xlsx["arquivo"] == id_arquivo:
-            if not res_xlsx["conferencias"]:
-                st.warning(
-                    "Nenhuma célula foi alterada. "
-                    "Verifique as colunas e a linha inicial."
-                )
-            else:
-                st.success(
-                    "Excel pronto. "
-                    + str(len(res_xlsx["conferencias"]))
-                    + " célula(s) processada(s)."
-                )
-
-                st.subheader("Conferência")
-
-                st.dataframe(
-                    pd.DataFrame(res_xlsx["conferencias"]).astype(str),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                st.download_button(
-                    label="⬇️ Baixar Excel atualizado",
-                    data=res_xlsx["xlsx"],
-                    file_name=res_xlsx["nome_saida"],
-                    mime=MIME_XLSX,
-                )
-
+        st.session_state["resultado"] = {
+            "parametros": parametros,
+            "dados": dados,
+            "nome": nome_saida,
+            "mime": mime,
+            "rotulo": rotulo,
+            "conferencias": conferencias,
+            "miniatura": miniatura,
+            "reajustou": reajustar,
+        }
+        gerou = True
     except Exception as erro:
-        st.error(
-            "Não foi possível abrir ou salvar este Excel. "
-            "Detalhe técnico: " + str(erro)
+        gerou = False
+        erro_amigavel(
+            "Não consegui preparar o arquivo. Confira se é a tabela certa "
+            "e tente de novo. Se continuar, peça ajuda a quem cuida do sistema.",
+            erro,
         )
+    if gerou:
+        # Redesenha a tela para o botão "Gerar" já aparecer claro
+        # e o destaque ficar no "Baixar".
+        st.rerun()
+
+resultado = st.session_state.get("resultado")
+if resultado and resultado["parametros"] != parametros:
+    st.info("Você mudou alguma escolha. Clique em **Gerar arquivo** de novo.")
+elif resultado:
+    quantidade = len(resultado["conferencias"])
+    if resultado["reajustou"] and quantidade == 0:
+        st.warning(
+            "O arquivo foi gerado, mas nenhum preço foi reajustado. "
+            "Abra **Mais opções** e confira a coluna dos preços."
+        )
+    else:
+        texto = (
+            f"✅ Pronto! {quantidade} preço(s) reajustado(s)."
+            if resultado["reajustou"] else "✅ Pronto! A planilha está pronta."
+        )
+        st.markdown(f'<div class="dress-pronto">{texto}</div>', unsafe_allow_html=True)
+
+    st.download_button(
+        resultado["rotulo"],
+        data=resultado["dados"],
+        file_name=resultado["nome"],
+        mime=resultado["mime"],
+        type="primary",
+        use_container_width=True,
+    )
+
+    if resultado["miniatura"]:
+        st.image(resultado["miniatura"], caption="Como ficou a primeira página", width=520)
+
+    if resultado["conferencias"]:
+        with st.expander("Ver a lista de preços (antes e depois)"):
+            st.dataframe(
+                pd.DataFrame(resultado["conferencias"]).astype(str),
+                use_container_width=True,
+                hide_index=True,
+            )
