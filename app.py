@@ -1,3 +1,4 @@
+import hashlib
 import io
 import re
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
@@ -9,7 +10,7 @@ import streamlit as st
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 
 # ==========================================================
@@ -325,10 +326,11 @@ def remover_colunas_pdf(pagina, colunas_remover, centros=None):
         for linha in bloco.get("lines", []):
             for span in linha.get("spans", []):
                 texto = span.get("text", "").strip()
-                m = re.fullmatch(r"TAB\s*([123])", texto, re.IGNORECASE)
+                # Mesma regra de localizar_cabecalhos_tabelas: CIF = coluna 1.
+                m = re.fullmatch(r"TAB\s*([123])|CIF", texto, re.IGNORECASE)
                 if not m:
                     continue
-                numero = int(m.group(1))
+                numero = int(m.group(1)) if m.group(1) else 1
                 if numero in colunas_remover:
                     caixas_cabecalho.append(pymupdf.Rect(span["bbox"]))
                 if numero == 1:
@@ -644,9 +646,11 @@ def atualizar_pdf_mantendo_layout(
 def converter_valor_excel_para_decimal(valor):
     """
     Aceita:
-    926.82
-    926,82
-    1.073,88
+    926.82     -> 926.82
+    926,82     -> 926.82
+    1073,88    -> 1073.88
+    1.073,88   -> 1073.88
+    1.051      -> 1051   (ponto seguido de 3 dígitos = milhar)
     R$ 1.073,88
     """
     if valor is None:
@@ -663,7 +667,6 @@ def converter_valor_excel_para_decimal(valor):
     if not texto:
         return None
 
-    tinha_moeda = "R$" in texto.upper()
     texto = texto.upper().replace("R$", "").strip()
     texto = texto.replace(" ", "")
 
@@ -671,9 +674,9 @@ def converter_valor_excel_para_decimal(valor):
         texto = texto.replace(".", "").replace(",", ".")
     elif "," in texto:
         texto = texto.replace(",", ".")
-    elif tinha_moeda and "." in texto:
-        # Na tabela DUE DECOR, "R$ 1.051" significa mil e cinquenta e um,
-        # não um valor decimal de 1,051.
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", texto):
+        # "1.051" ou "R$ 1.051" significa mil e cinquenta e um,
+        # não um valor decimal de 1,051 (padrão brasileiro).
         texto = texto.replace(".", "")
 
     try:
@@ -704,14 +707,36 @@ def parece_preco_excel(valor):
     padrao = (
         r"^\s*"
         r"(R\$\s*)?"
-        r"\d{1,3}(?:\.\d{3})*"
-        r"(?:,\d{1,2})?"
+        r"(?:"
+        r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"  # 1.073 / 1.073,88
+        r"|\d+(?:,\d{1,2})?"                 # 926 / 1073,88
+        r"|\d+\.\d{1,2}"                     # 926.82
+        r")"
         r"\s*$"
     )
 
     return bool(re.match(padrao, valor))
 
 
+def calcular_novo_valor_excel(valor_original, multiplicador):
+    """Valor que a célula vai receber, ou None se ela não for alterada.
+
+    Usada tanto na prévia quanto na geração, para as duas sempre baterem.
+    """
+    if not parece_preco_excel(valor_original):
+        return None
+
+    valor_decimal = converter_valor_excel_para_decimal(valor_original)
+    if valor_decimal is None:
+        return None
+
+    novo_valor = arredondar_sempre_para_cima(
+        valor_decimal * Decimal(str(multiplicador))
+    )
+
+    if "R$" in str(valor_original).upper():
+        return formatar_preco_brasileiro(novo_valor)
+    return novo_valor
 
 
 def detectar_colunas_precos_excel(planilha, limite_amostra=500):
@@ -802,23 +827,14 @@ def atualizar_excel(
                     })
                     continue
 
-                if not parece_preco_excel(valor_original):
+                novo_valor = calcular_novo_valor_excel(
+                    valor_original, multiplicador
+                )
+                if novo_valor is None:
                     continue
 
-                valor_decimal = converter_valor_excel_para_decimal(
-                    valor_original
-                )
-                if valor_decimal is None:
-                    continue
-
-                novo_valor = arredondar_sempre_para_cima(
-                    valor_decimal * Decimal(str(multiplicador))
-                )
-
-                if "R$" in str(valor_original).upper():
-                    celula.value = formatar_preco_brasileiro(novo_valor)
-                else:
-                    celula.value = novo_valor
+                celula.value = novo_valor
+                if isinstance(novo_valor, int):
                     formato_anterior = str(celula.number_format)
                     if "R$" in formato_anterior or "$" in formato_anterior:
                         celula.number_format = "R$ #,##0"
@@ -974,6 +990,7 @@ def converter_pdf_para_excel(arquivo_pdf):
     linha_texto = 2
     linha_tabelas = 1
     quantidade_tabelas = 0
+    paginas_com_erro = []
 
     for numero_pagina, pagina in enumerate(
         documento,
@@ -1020,7 +1037,8 @@ def converter_pdf_para_excel(arquivo_pdf):
                 quantidade_tabelas += 1
 
         except Exception:
-            pass
+            # Não interrompe a conversão, mas avisa o usuário depois.
+            paginas_com_erro.append(numero_pagina)
 
         planilha_visual = workbook.create_sheet(
             "Visual página " + str(numero_pagina)
@@ -1073,7 +1091,7 @@ def converter_pdf_para_excel(arquivo_pdf):
 
     documento.close()
 
-    return arquivo_final.getvalue(), quantidade_tabelas
+    return arquivo_final.getvalue(), quantidade_tabelas, paginas_com_erro
 
 
 # ==========================================================
@@ -1105,6 +1123,15 @@ if arquivo is None:
 nome_arquivo = arquivo.name
 extensao = Path(nome_arquivo).suffix.lower()
 conteudo_arquivo = arquivo.getvalue()
+# Identifica o arquivo pelo conteúdo, não só pelo nome.
+id_arquivo = hashlib.sha256(conteudo_arquivo).hexdigest()
+
+
+def mostrar_aviso_resultado_desatualizado():
+    st.info(
+        "As opções mudaram desde a última geração. "
+        "Clique no botão para gerar de novo com as opções atuais."
+    )
 
 
 # ==========================================================
@@ -1184,6 +1211,17 @@ if extensao == ".pdf":
             ):
                 colunas_remover.append(numero_coluna)
 
+        # Tudo que muda o PDF gerado. Se algo mudar, o resultado antigo
+        # deixa de ser oferecido para download.
+        parametros_pdf = (
+            id_arquivo,
+            multiplicador,
+            deixar_fundo_branco,
+            tuple(colunas_remover),
+            formato_saida,
+            tuple(selecionadas_pdf),
+        )
+
         if st.button(
             "Gerar PDF com preços atualizados",
             type="primary",
@@ -1200,7 +1238,8 @@ if extensao == ".pdf":
                     )
 
                 st.session_state["res_pdf"] = {
-                    "arquivo": nome_arquivo,
+                    "arquivo": id_arquivo,
+                    "parametros": parametros_pdf,
                     "pdf": resultado,
                     "conferencias": conferencias,
                     "colunas": list(colunas_remover),
@@ -1218,7 +1257,9 @@ if extensao == ".pdf":
         # O resultado fica guardado, então o download não faz ele sumir.
         res_pdf = st.session_state.get("res_pdf")
 
-        if res_pdf and res_pdf["arquivo"] == nome_arquivo:
+        if res_pdf and res_pdf["arquivo"] == id_arquivo and res_pdf["parametros"] != parametros_pdf:
+            mostrar_aviso_resultado_desatualizado()
+        elif res_pdf and res_pdf["arquivo"] == id_arquivo:
             if not res_pdf["conferencias"]:
                 st.warning(
                     "Nenhum preço foi identificado. "
@@ -1228,7 +1269,7 @@ if extensao == ".pdf":
             else:
                 colunas_txt = (
                     " Colunas removidas: "
-                    + ", ".join("TAB " + str(c) for c in res_pdf["colunas"])
+                    + ", ".join(nomes_colunas_pdf.get(c, str(c)) for c in res_pdf["colunas"])
                     + "."
                     if res_pdf["colunas"]
                     else " Nenhuma coluna removida."
@@ -1263,14 +1304,15 @@ if extensao == ".pdf":
         ):
             try:
                 with st.spinner("Extraindo textos, tabelas e páginas..."):
-                    resultado, quantidade_tabelas = converter_pdf_para_excel(
-                        conteudo_arquivo
+                    resultado, quantidade_tabelas, paginas_com_erro = (
+                        converter_pdf_para_excel(conteudo_arquivo)
                     )
 
                 st.session_state["res_conv"] = {
-                    "arquivo": nome_arquivo,
+                    "arquivo": id_arquivo,
                     "xlsx": resultado,
                     "tabelas": quantidade_tabelas,
+                    "paginas_com_erro": paginas_com_erro,
                     "nome_saida": Path(nome_arquivo).stem + "_convertido.xlsx",
                 }
 
@@ -1283,12 +1325,18 @@ if extensao == ".pdf":
 
         res_conv = st.session_state.get("res_conv")
 
-        if res_conv and res_conv["arquivo"] == nome_arquivo:
+        if res_conv and res_conv["arquivo"] == id_arquivo:
             st.success(
                 "Excel pronto. "
                 + str(res_conv["tabelas"])
                 + " tabela(s) identificada(s)."
             )
+            if res_conv["paginas_com_erro"]:
+                st.warning(
+                    "Não foi possível procurar tabelas na(s) página(s) "
+                    + ", ".join(str(p) for p in res_conv["paginas_com_erro"])
+                    + ". O texto e a imagem dessas páginas foram incluídos normalmente."
+                )
 
             st.download_button(
                 label="⬇️ Baixar Excel convertido",
@@ -1355,12 +1403,10 @@ elif extensao == ".xlsx":
                 default=letras_detectadas,
                 help="A seleção será aplicada às mesmas letras de coluna em todas as abas."
             )
-            numeros_colunas = []
-            for letra in letras_colunas_selecionadas:
-                n = 0
-                for caractere in letra:
-                    n = n * 26 + ord(caractere) - ord("A") + 1
-                numeros_colunas.append(n)
+            numeros_colunas = [
+                column_index_from_string(letra)
+                for letra in letras_colunas_selecionadas
+            ]
             if not numeros_colunas:
                 st.warning("Selecione pelo menos uma coluna.")
                 st.stop()
@@ -1405,17 +1451,10 @@ elif extensao == ".xlsx":
                 st.warning("Selecione pelo menos uma coluna.")
                 st.stop()
 
-            numeros_colunas = []
-            for letra in letras_colunas_selecionadas:
-                numero_coluna = 0
-                for caractere in letra:
-                    numero_coluna = (
-                        numero_coluna * 26
-                        + ord(caractere)
-                        - ord("A")
-                        + 1
-                    )
-                numeros_colunas.append(numero_coluna)
+            numeros_colunas = [
+                column_index_from_string(letra)
+                for letra in letras_colunas_selecionadas
+            ]
 
             planilhas_previa = [planilha_preview]
 
@@ -1429,9 +1468,10 @@ elif extensao == ".xlsx":
         )
 
         # ==================================================
-        # PRÉVIA (mesma regra da geração real)
+        # PRÉVIA (mesma regra da geração real, só as primeiras linhas)
         # ==================================================
 
+        LINHAS_PREVIA = 10
         dados_previa = []
 
         for planilha_atual in planilhas_previa:
@@ -1443,31 +1483,28 @@ elif extensao == ".xlsx":
                     linha_inicio,
                     min(
                         planilha_atual.max_row + 1,
-                        linha_inicio + 10,
+                        linha_inicio + LINHAS_PREVIA,
                     ),
                 ):
-                    valor_original = planilha_atual.cell(
+                    celula_previa = planilha_atual.cell(
                         numero_linha,
                         numero_coluna,
-                    ).value
+                    )
+                    valor_original = celula_previa.value
 
                     if valor_original is None:
                         continue
 
-                    if e_formula(valor_original):
-                        novo_valor = manter_formula_original(valor_original)
-                    elif not parece_preco_excel(valor_original):
-                        novo_valor = "Não será alterado"
+                    if celula_previa.is_date:
+                        novo_valor = "Não será alterado (data)"
+                    elif e_formula(valor_original):
+                        novo_valor = str(valor_original) + " (fórmula mantida)"
                     else:
-                        valor_decimal = converter_valor_excel_para_decimal(
-                            valor_original
+                        novo_valor = calcular_novo_valor_excel(
+                            valor_original, multiplicador
                         )
-                        if valor_decimal is None:
+                        if novo_valor is None:
                             novo_valor = "Não será alterado"
-                        else:
-                            novo_valor = arredondar_sempre_para_cima(
-                                valor_decimal * Decimal(str(multiplicador))
-                            )
 
                     dados_previa.append({
                         "Aba": planilha_atual.title,
@@ -1480,6 +1517,10 @@ elif extensao == ".xlsx":
 
         if dados_previa:
             st.subheader("Prévia")
+            st.caption(
+                "Mostra só as primeiras " + str(LINHAS_PREVIA)
+                + " linhas de cada coluna. O arquivo gerado processa todas."
+            )
 
             st.dataframe(
                 pd.DataFrame(dados_previa),
@@ -1496,6 +1537,14 @@ elif extensao == ".xlsx":
         # ==================================================
         # GERAR EXCEL
         # ==================================================
+
+        parametros_xlsx = (
+            id_arquivo,
+            multiplicador,
+            nome_aba,
+            linha_inicio,
+            tuple(numeros_colunas),
+        )
 
         if st.button(
             "Gerar Excel atualizado",
@@ -1515,7 +1564,8 @@ elif extensao == ".xlsx":
                 )
 
             st.session_state["res_xlsx"] = {
-                "arquivo": nome_arquivo,
+                "arquivo": id_arquivo,
+                "parametros": parametros_xlsx,
                 "xlsx": resultado,
                 "conferencias": conferencias,
                 "nome_saida": Path(nome_arquivo).stem + "_precos_atualizados.xlsx",
@@ -1523,7 +1573,9 @@ elif extensao == ".xlsx":
 
         res_xlsx = st.session_state.get("res_xlsx")
 
-        if res_xlsx and res_xlsx["arquivo"] == nome_arquivo:
+        if res_xlsx and res_xlsx["arquivo"] == id_arquivo and res_xlsx["parametros"] != parametros_xlsx:
+            mostrar_aviso_resultado_desatualizado()
+        elif res_xlsx and res_xlsx["arquivo"] == id_arquivo:
             if not res_xlsx["conferencias"]:
                 st.warning(
                     "Nenhuma célula foi alterada. "
