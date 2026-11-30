@@ -230,21 +230,49 @@ def calcular_limites_colunas(pagina, centros):
     return limites
 
 
-def localizar_precos_na_pagina(pagina, colunas_precos=(1,), centros=None):
-    """Localiza preços pelas coordenadas das colunas TAB do PDF.
+NOMES_COLUNAS_TAB = {1: "TAB 1 / CIF", 2: "TAB 2", 3: "TAB 3"}
+
+
+def colunas_de_preco(documento, colunas_documento):
+    """Colunas onde os preços podem estar.
+
+    Usa as colunas do cabeçalho do documento (detectar_colunas). Se não
+    houver cabeçalho reconhecível, cai nos cabeçalhos TAB 1/2/3 ou CIF.
+    Retorna [{'nome', 'x0', 'x1'}].
+    """
+    if colunas_documento:
+        return list(colunas_documento)
+    for pagina in documento:
+        centros = localizar_cabecalhos_tabelas(pagina)
+        if centros:
+            limites = calcular_limites_colunas(pagina, centros)
+            return [
+                {"nome": NOMES_COLUNAS_TAB[n], "x0": x0, "x1": x1}
+                for n, (x0, x1) in sorted(limites.items(), key=lambda i: i[1][0])
+            ]
+    return []
+
+
+def contar_precos_por_coluna(documento, colunas):
+    """Quantos preços existem em cada coluna do documento inteiro."""
+    contagem = {c["nome"]: 0 for c in colunas}
+    for pagina in documento:
+        for preco in localizar_precos_na_pagina(pagina, colunas):
+            contagem[preco["coluna"]] += 1
+    return contagem
+
+
+def localizar_precos_na_pagina(pagina, colunas, nomes_precos=None):
+    """Localiza preços nas colunas escolhidas (nomes_precos; None = todas).
 
     Usa 'rawdict' para obter a caixa EXATA do preço (por caractere),
     em vez de estimar por proporção de letras.
     """
     encontrados = []
-
-    if centros is None:
-        centros = localizar_cabecalhos_tabelas(pagina)
-
-    if not centros:
+    if not colunas:
         return encontrados
 
-    limites = calcular_limites_colunas(pagina, centros)
+    limites = {c["nome"]: (c["x0"], c["x1"]) for c in colunas}
     estrutura = pagina.get_text("rawdict")
 
     for bloco in estrutura.get("blocks", []):
@@ -269,12 +297,14 @@ def localizar_precos_na_pagina(pagina, colunas_precos=(1,), centros=None):
 
                     centro_preco = (x0 + x1) / 2
                     coluna_encontrada = None
-                    for numero, (esquerda, direita) in limites.items():
+                    for nome, (esquerda, direita) in limites.items():
                         if esquerda <= centro_preco <= direita:
-                            coluna_encontrada = numero
+                            coluna_encontrada = nome
                             break
 
-                    if coluna_encontrada not in colunas_precos:
+                    if coluna_encontrada is None:
+                        continue
+                    if nomes_precos is not None and coluna_encontrada not in nomes_precos:
                         continue
 
                     encontrados.append({
@@ -414,12 +444,14 @@ def atualizar_pdf_mantendo_layout(
     multiplicador,
     deixar_fundo_branco=True,
     formato_saida="Manter layout original",
-    colunas_precos=(1,),
+    colunas_precos=None,
     colunas_documento=(),
     colunas_manter=None,
 ):
-    """colunas_documento vem de detectar_colunas; só as colunas cujos
-    nomes estão em colunas_manter ficam no PDF final (None = todas)."""
+    """colunas_precos: nomes das colunas cujos preços são alterados
+    (None = todas). colunas_documento vem de detectar_colunas; só as
+    colunas cujos nomes estão em colunas_manter ficam no PDF final
+    (None = todas)."""
     documento = pymupdf.open(
         stream=arquivo_pdf,
         filetype="pdf",
@@ -432,17 +464,14 @@ def atualizar_pdf_mantendo_layout(
         for pagina in documento:
             colocar_fundo_branco(pagina)
 
-    centros_anteriores = {}
-    for numero_pagina, pagina in enumerate(documento, start=1):
-        # Reutiliza as colunas quando o cabeçalho não se repete.
-        centros = localizar_cabecalhos_tabelas(pagina)
-        if centros:
-            centros_anteriores = centros.copy()
-        else:
-            centros = centros_anteriores.copy()
+    # As colunas valem para o documento todo (o cabeçalho costuma
+    # aparecer só na primeira página).
+    colunas_busca = colunas_de_preco(documento, colunas_documento)
+    nomes_precos = set(colunas_precos) if colunas_precos is not None else None
 
+    for numero_pagina, pagina in enumerate(documento, start=1):
         precos_pagina = localizar_precos_na_pagina(
-            pagina, colunas_precos=tuple(colunas_precos), centros=centros
+            pagina, colunas_busca, nomes_precos
         )
         substituicoes = []
 
@@ -890,28 +919,37 @@ if extensao == ".pdf":
                 "para caberem vários produtos por página, em vez de um produto por folha."
             )
 
-        # Detecta cabeçalhos de preço disponíveis no documento (TAB 1/2/3 ou CIF).
+        # Todas as colunas do documento podem ter preços para alterar.
         documento_detect = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
-        colunas_detectadas = set()
-        for pagina_detect in documento_detect:
-            colunas_detectadas.update(localizar_cabecalhos_tabelas(pagina_detect).keys())
+        colunas_busca = colunas_de_preco(documento_detect, colunas_documento)
+        precos_por_coluna = contar_precos_por_coluna(documento_detect, colunas_busca)
         documento_detect.close()
-        if not colunas_detectadas:
-            st.warning("Não identifiquei cabeçalhos TAB 1/2/3 ou CIF. Não é seguro atualizar automaticamente este PDF.")
+        if not colunas_busca:
+            st.warning(
+                "Não identifiquei as colunas deste PDF (nem um cabeçalho como "
+                "PRODUTOS / CORES / CIF, nem TAB 1/2/3). Não é seguro atualizar "
+                "automaticamente."
+            )
             st.stop()
 
-        nomes_colunas_pdf = {1: "TAB 1 / CIF", 2: "TAB 2", 3: "TAB 3"}
-        opcoes_colunas_pdf = sorted(colunas_detectadas)
+        opcoes_colunas_pdf = [c["nome"] for c in colunas_busca]
+        # Sugere a coluna com mais preços.
+        mais_precos = max(opcoes_colunas_pdf, key=lambda n: precos_por_coluna[n])
         selecionadas_pdf = st.multiselect(
             "Coluna(s) que contêm os preços que deseja alterar",
             options=opcoes_colunas_pdf,
-            default=[opcoes_colunas_pdf[0]],
-            format_func=lambda n: nomes_colunas_pdf.get(n, "Coluna " + str(n)),
-            help="O aplicativo identifica os cabeçalhos existentes. Selecione uma ou mais colunas de preço."
+            default=[mais_precos] if precos_por_coluna[mais_precos] else [],
+            format_func=lambda n: f"{n} ({precos_por_coluna[n]} preço(s))",
+            help=(
+                "Todas as colunas do documento aparecem aqui, com a quantidade "
+                "de preços encontrados em cada uma. Escolha uma ou mais."
+            ),
+            key="colunas_precos_pdf",
         )
         if not selecionadas_pdf:
             st.warning("Selecione pelo menos uma coluna de preços.")
             st.stop()
+        selecionadas_pdf = [n for n in opcoes_colunas_pdf if n in selecionadas_pdf]
 
         colunas_removidas = (
             [n for n in nomes_colunas_documento if n not in colunas_manter]
@@ -970,9 +1008,10 @@ if extensao == ".pdf":
         elif res_pdf and res_pdf["arquivo"] == id_arquivo:
             if not res_pdf["conferencias"]:
                 st.warning(
-                    "Nenhum preço foi identificado. "
-                    "O PDF pode ser escaneado, não ter cabeçalhos TAB 1/2/3 "
-                    "ou usar outro padrão de preço."
+                    "Nenhum preço foi identificado na(s) coluna(s) escolhida(s). "
+                    "Confira a escolha acima (a quantidade de preços aparece ao "
+                    "lado de cada coluna). O PDF também pode ser escaneado ou "
+                    "usar outro padrão de preço."
                 )
             else:
                 colunas_txt = (
@@ -987,7 +1026,7 @@ if extensao == ".pdf":
                     "PDF pronto. "
                     + str(len(res_pdf["conferencias"]))
                     + " preço(s) atualizado(s) nas colunas "
-                    + ", ".join(nomes_colunas_pdf.get(c, str(c)) for c in res_pdf["colunas_precos"])
+                    + ", ".join(res_pdf["colunas_precos"])
                     + "."
                     + colunas_txt
                 )
