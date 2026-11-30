@@ -27,6 +27,12 @@ from colunas_pdf import segmentos_do_span
 PT_PARA_PX = 96 / 72
 TOLERANCIA_X = 2.0  # pontos: bordas mais próximas que isso viram uma só
 TOLERANCIA_Y = 1.0
+# O Excel arredonda alturas de linha e larguras de coluna para pixels
+# inteiros (1 px = 0,75 pt). A grade usa só múltiplos disso, para que
+# nada encolha no arredondamento (com muitas linhas finas, a perda
+# somada cortava os textos na altura).
+PASSO_PT = 0.75
+MARGEM_PAGINA_PT = 6  # branco mantido acima e abaixo do conteúdo de cada página
 
 PRECO_COMPLETO = re.compile(r"(R\$\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}")
 
@@ -275,6 +281,33 @@ def _indice(bordas, valor):
     return min(candidatos, key=lambda j: abs(bordas[j] - valor))
 
 
+def _altura_por_ponto(texto):
+    """Altura que a célula precisa, em múltiplos do tamanho da fonte.
+
+    O Excel centraliza a linha de texto na célula e corta o que passar.
+    O que precisa caber é o desenho das letras: menos em "ESPELHOS"
+    (só maiúsculas, nada abaixo da linha) do que em "Pés Mel: 30cm"
+    (acento em maiúscula e letras que descem, como p e g).
+    """
+    desce = any(c in "gjpqy,;()[]{}|" for c in texto)
+    acento_alto = any(c in "ÁÀÂÃÉÊÍÓÔÕÚÇÄËÏÖÜ" for c in texto)
+    # Linha centralizada: a folga de cima e a de baixo crescem juntas,
+    # então o lado mais exigente define a altura.
+    if acento_alto:
+        return 1.22  # til/crase em maiúscula sobem acima da linha
+    if desce:
+        return 1.02
+    return 0.86
+
+
+def _grade(valores, tolerancia):
+    """Bordas agrupadas e encaixadas na grade de pixels do Excel."""
+    return sorted({
+        round(v / PASSO_PT) * PASSO_PT
+        for v in _agrupar_bordas(valores, tolerancia)
+    })
+
+
 def _faixa(bordas, inicio, fim):
     """Faixa [a, b) de linhas/colunas da grade que cobre inicio..fim."""
     a = _indice(bordas, inicio)
@@ -343,12 +376,26 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
     imagens = conteudo["imagens"]
     L = linha_inicial
 
-    ys = [0, altura]
+    # Só a faixa da página que tem conteúdo (+ uma margem): numa aba única,
+    # o branco do fim de uma página somado ao do começo da próxima virava
+    # um buraco grande. Fundos brancos não contam como conteúdo.
+    ys_conteudo = []
+    for t in textos:
+        ys_conteudo += [t["y0"], t["y1"]]
+    for caixa, cor in retangulos:
+        if cor != "FFFFFF":
+            ys_conteudo += [caixa.y0, caixa.y1]
+    for caixa, _ in imagens:
+        ys_conteudo += [caixa.y0, caixa.y1]
+    topo = max(0, min(ys_conteudo, default=0) - MARGEM_PAGINA_PT)
+    base = min(altura, max(ys_conteudo, default=altura) + MARGEM_PAGINA_PT)
+
+    ys = [topo, base]
     for t in textos:
         ys += [t["y0"], t["y1"]]
     for caixa, _ in retangulos + imagens:
         ys += [caixa.y0, caixa.y1]
-    by = _agrupar_bordas([min(max(y, 0), altura) for y in ys], TOLERANCIA_Y)
+    by = _grade([min(max(y, topo), base) for y in ys], TOLERANCIA_Y)
     total_colunas, total_linhas = len(bx) - 1, len(by) - 1
 
     for r in range(total_linhas):
@@ -422,25 +469,65 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
         # As letras ficam na parte de baixo da caixa (a folga é em cima).
         y_letras = t["y0"] + 0.65 * (t["y1"] - t["y0"])
         r_letras = min(max(bisect.bisect_right(by, y_letras) - 1, r0), r1 - 1)
-        cor_ancora = cor_celula.get((r_letras, c0))
-        while r1 - r0 > 1 and cor_celula.get((r0, c0)) != cor_ancora:
+        cor_ancora = cor_celula.get((r_letras, c0), "FFFFFF")
+        while r1 - r0 > 1 and cor_celula.get((r0, c0), "FFFFFF") != cor_ancora:
             r0 += 1
-        while r1 - r0 > 1 and cor_celula.get((r1 - 1, c0)) != cor_ancora:
+        while r1 - r0 > 1 and cor_celula.get((r1 - 1, c0), "FFFFFF") != cor_ancora:
             r1 -= 1
+
+        # Altura: o Excel corta o texto que não cabe na altura da célula.
+        # Cresce para linhas livres de mesma cor; quando falta pouco, só
+        # aceita linhas pequenas (uma linha grande vizinha tiraria o texto
+        # do lugar). O que ainda faltar é resolvido diminuindo a fonte.
+        tamanho = t["estilo"]["tamanho"]
+        ALTURA_POR_PONTO = _altura_por_ponto(t["texto"])
+        altura_necessaria = tamanho * ALTURA_POR_PONTO
+
+        def aceita(r):
+            falta = altura_necessaria - (by[r1] - by[r0])
+            altura_linha = by[r + 1] - by[r]
+            return falta >= altura_necessaria * 0.12 or altura_linha <= max(2.0, falta * 2.5)
+
+        def linha_livre(r):
+            return 0 <= r < total_linhas and all(
+                (r, c) not in reservadas and (r, c) not in usadas
+                and cor_celula.get((r, c), "FFFFFF") == cor_ancora
+                for c in range(c0, c1)
+            )
+
+        # Cresce para o lado que mantém o meio da célula mais perto do meio
+        # do texto (o texto é centralizado na vertical e não pode "descer").
+        centro_texto = (t["y0"] + t["y1"]) / 2
+        while by[r1] - by[r0] < altura_necessaria:
+            opcoes = []
+            if linha_livre(r1) and aceita(r1):
+                opcoes.append((abs((by[r0] + by[r1 + 1]) / 2 - centro_texto), "baixo"))
+            if linha_livre(r0 - 1) and aceita(r0 - 1):
+                opcoes.append((abs((by[r0 - 1] + by[r1]) / 2 - centro_texto), "cima"))
+            if not opcoes:
+                break
+            if min(opcoes)[1] == "baixo":
+                r1 += 1
+            else:
+                r0 -= 1
+        # Arredonda para baixo (meio ponto), para nunca passar da altura.
+        tamanho_excel = min(
+            tamanho,
+            max(6, math.floor((by[r1] - by[r0]) / ALTURA_POR_PONTO * 2) / 2),
+        )
 
         # Dá folga para o texto não ser cortado (a fonte do Excel pode
         # ficar um pouco mais larga), usando só células livres de mesma cor.
         def livre(c):
             return 0 <= c < total_colunas and all(
                 (r, c) not in reservadas and (r, c) not in usadas
-                and cor_celula.get((r, c)) == cor_ancora
+                and cor_celula.get((r, c), "FFFFFF") == cor_ancora
                 for r in range(r0, r1)
             )
 
         # Largura que o texto deve precisar no Excel (as fontes do Excel
         # costumam sair mais largas que no PDF). Para números conta o
         # texto exibido, ex.: "R$ 2.485,00".
-        tamanho = t["estilo"]["tamanho"]
         necessario = max(
             (t["x1"] - t["x0"]) * 1.15,
             len(t["texto"]) * tamanho * (0.66 if alinhar_direita else 0.5),
@@ -449,7 +536,14 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
         def largura(a, b):
             return bx[b] - bx[a]
 
-        if alinhar_direita:
+        if formato and "R$" in formato:
+            # Contábil: a célula começa onde o "R$" está no PDF e vai até
+            # a borda da faixa, para todos os R$ e números ficarem alinhados.
+            while livre(c1):
+                c1 += 1
+            while largura(c0, c1) < necessario and livre(c0 - 1):
+                c0 -= 1
+        elif alinhar_direita:
             while largura(c0, c1) < necessario and livre(c0 - 1):
                 c0 -= 1
             # Sem espaço à esquerda: usa o que houver à direita.
@@ -468,7 +562,7 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
             celula.number_format = formato
         e = t["estilo"]
         celula.font = Font(
-            name=e["fonte"], size=e["tamanho"], bold=e["negrito"],
+            name=e["fonte"], size=tamanho_excel, bold=e["negrito"],
             italic=e["italico"], color=e["cor"],
         )
         celula.alignment = Alignment(
@@ -539,7 +633,7 @@ def converter_pdf_para_excel(arquivo_pdf):
     for conteudo in conteudos:
         if conteudo:
             xs += _bordas_x(conteudo)
-    bx = _agrupar_bordas([min(max(x, 0), largura) for x in xs], TOLERANCIA_X)
+    bx = _grade([min(max(x, 0), largura) for x in xs], TOLERANCIA_X)
 
     workbook = Workbook()
     planilha = workbook.active
