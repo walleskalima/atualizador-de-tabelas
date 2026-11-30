@@ -417,7 +417,9 @@ def achar_corte(pagina_origem, altura, largura):
 
     1) Prefere uma linha horizontal separadora entre produtos.
     2) Senão, usa o maior espaço vazio (sem texto e sem imagem) perto do meio.
-    3) Só em último caso corta em altura/2.
+    3) Senão, corta na borda de uma foto de produto (fotos coladas umas
+       nas outras), desde que nenhum texto ou imagem seja atravessado.
+    4) Só em último caso corta em altura/2.
     """
     separadores = []
 
@@ -433,14 +435,17 @@ def achar_corte(pagina_origem, altura, largura):
     if separadores:
         return min(separadores, key=lambda y: abs(y - altura / 2))
 
-    faixas = [(w[1], w[3]) for w in pagina_origem.get_text("words")]
+    faixas_texto = [(w[1], w[3]) for w in pagina_origem.get_text("words")]
+    faixas_imagem = []
     try:
         for info in pagina_origem.get_image_info():
             bbox = info.get("bbox")
             if bbox:
-                faixas.append((bbox[1], bbox[3]))
+                faixas_imagem.append((bbox[1], bbox[3]))
     except Exception:
+        # Sem a posição das imagens, o corte usa só o texto.
         pass
+    faixas = faixas_texto + faixas_imagem
 
     faixas.sort()
     lacunas = []
@@ -451,6 +456,19 @@ def achar_corte(pagina_origem, altura, largura):
         fim = max(fim, y1)
 
     candidatos = [y for y in lacunas if altura * 0.30 < y < altura * 0.70]
+    if candidatos:
+        return min(candidatos, key=lambda y: abs(y - altura / 2))
+
+    def atravessa(y):
+        if any(y0 < y - 1 and y1 > y + 1 for y0, y1 in faixas_texto):
+            return True
+        return any(y0 < y - 3 and y1 > y + 3 for y0, y1 in faixas_imagem)
+
+    bordas = {borda for faixa in faixas_imagem for borda in faixa}
+    candidatos = [
+        y for y in bordas
+        if altura * 0.30 < y < altura * 0.70 and not atravessa(y)
+    ]
     if candidatos:
         return min(candidatos, key=lambda y: abs(y - altura / 2))
 
@@ -589,14 +607,17 @@ def atualizar_pdf_mantendo_layout(
 
         for item in substituicoes:
             caixa = item["caixa_original"]
-            tamanho = item["tamanho"] * (1.5 if aumentar_preco else 1.0)
+            # Mesmo tamanho do preço original. No formato A4 a página
+            # inteira já é ampliada depois; aumentar só o preço fazia o
+            # número invadir o "R$" ao lado e passar da linha de corte.
+            tamanho = item["tamanho"]
 
             # Sempre alinhado à direita, na borda do preço original
             # (e não no limite estimado da coluna, que era curto demais).
             if item["tinha_rs"]:
                 x_min = caixa.x0 - 2
             else:
-                x_min = item["x_esquerda_coluna"] if aumentar_preco else caixa.x0 - 15
+                x_min = caixa.x0 - 15
 
             inserir_preco(
                 pagina,
@@ -606,7 +627,7 @@ def atualizar_pdf_mantendo_layout(
                 item["cor"],
                 baseline_y=item["baseline_y"],
                 x_min=x_min,
-                x_max=caixa.x1 + (4 if aumentar_preco else 0),
+                x_max=caixa.x1,
                 alinhar="dir",
             )
 
