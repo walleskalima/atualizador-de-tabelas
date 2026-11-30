@@ -13,6 +13,42 @@ import pymupdf
 
 
 # ----------------------------------------------------------
+# Trechos de texto
+# ----------------------------------------------------------
+
+def segmentos_do_span(span, fator=0.6):
+    """Divide um span (do 'rawdict') onde há um espaço grande entre letras.
+
+    Ao salvar, o PDF pode juntar textos vizinhos num só span (ex.:
+    "AMADEIRADO      R$"). Separados, cada pedaço volta a ser tratado
+    como o texto independente que é. Retorna [{'texto', 'x0', 'x1'}].
+    """
+    chars = span.get("chars", [])
+    tamanho = span.get("size", 10) or 10
+    segmentos = []
+    inicio = ultimo = None
+    for i, c in enumerate(chars):
+        if c["c"].isspace():
+            continue
+        if ultimo is not None and c["bbox"][0] - chars[ultimo]["bbox"][2] > tamanho * fator:
+            segmentos.append((inicio, ultimo))
+            inicio = None
+        if inicio is None:
+            inicio = i
+        ultimo = i
+    if inicio is not None:
+        segmentos.append((inicio, ultimo))
+    return [
+        {
+            "texto": "".join(c["c"] for c in chars[a:b + 1]),
+            "x0": chars[a]["bbox"][0],
+            "x1": chars[b]["bbox"][2],
+        }
+        for a, b in segmentos
+    ]
+
+
+# ----------------------------------------------------------
 # Detecção
 # ----------------------------------------------------------
 
@@ -149,32 +185,45 @@ def remover_colunas(pdf_bytes, colunas, manter):
         # de seção, título da página): tira da página e reescreve depois.
         reescrever = []
         obstaculos = [pymupdf.Rect(i["bbox"]) for i in pagina.get_image_info()]
-        for bloco in pagina.get_text("dict").get("blocks", []):
+        for bloco in pagina.get_text("rawdict").get("blocks", []):
             if bloco.get("type") != 0:
                 continue
             for linha in bloco.get("lines", []):
                 for span in linha.get("spans", []):
-                    texto = span.get("text", "").strip()
-                    if not texto:
-                        continue
-                    x0, y0, x1, y1 = span["bbox"]
+                    # Cada pedaço do span separado: textos vizinhos que o
+                    # PDF juntou num span só são decididos um a um.
+                    for seg in segmentos_do_span(span):
+                        x0, x1 = seg["x0"], seg["x1"]
+                        y0, y1 = span["bbox"][1], span["bbox"][3]
 
-                    def sobrepoe(c):
-                        return min(x1, c["x1"]) - max(x0, c["x0"]) > 1
+                        def sobrepoe(c):
+                            return min(x1, c["x1"]) - max(x0, c["x0"]) > 1
 
-                    toca_mantidas = sum(1 for c in mantidas if sobrepoe(c))
-                    toca_removida = any(sobrepoe(c) for c in removidas)
-                    # Título centralizado na página que passa por mais de
-                    # uma coluna: precisa ser centralizado de novo.
-                    centralizado = (
-                        toca_mantidas >= 2
-                        and abs((x0 + x1) / 2 - largura / 2) < largura * 0.12
-                    )
-                    if toca_mantidas and (toca_removida or centralizado):
-                        reescrever.append(span)
-                        pagina.add_redact_annot(pymupdf.Rect(span["bbox"]), fill=False)
-                    else:
-                        obstaculos.append(pymupdf.Rect(span["bbox"]))
+                        toca_mantidas = sum(1 for c in mantidas if sobrepoe(c))
+                        toca_removida = any(sobrepoe(c) for c in removidas)
+                        # Título centralizado na página que passa por mais de
+                        # uma coluna: precisa ser centralizado de novo.
+                        centralizado = (
+                            toca_mantidas >= 2
+                            and abs((x0 + x1) / 2 - largura / 2) < largura * 0.12
+                        )
+                        if toca_mantidas and (toca_removida or centralizado):
+                            reescrever.append({
+                                "texto": seg["texto"].strip(),
+                                "bbox": (x0, y0, x1, y1),
+                                "origin": span["origin"],
+                                "size": span["size"],
+                                "flags": span.get("flags", 0),
+                                "font": span.get("font", ""),
+                                "color": span.get("color", 0),
+                            })
+                            # Um pouco para dentro, para não apagar letras
+                            # de textos encostados (ex.: o preço ao lado).
+                            pagina.add_redact_annot(
+                                pymupdf.Rect(x0 + 0.5, y0, x1 - 0.5, y1), fill=False
+                            )
+                        else:
+                            obstaculos.append(pymupdf.Rect(x0, y0, x1, y1))
         if reescrever:
             pagina.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_NONE,
@@ -198,7 +247,7 @@ def remover_colunas(pdf_bytes, colunas, manter):
 
         escrita = pymupdf.TextWriter(nova.rect)
         for span in reescrever:
-            texto = span["text"].strip()
+            texto = span["texto"]
             negrito = bool(int(span.get("flags", 0)) & 16) or "bold" in span.get("font", "").lower()
             # Fonte embutida pelo TextWriter: não depende de nomes de fonte
             # ("helv"/"hebo") que o PDF de origem já possa ter usado.

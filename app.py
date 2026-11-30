@@ -846,6 +846,44 @@ def mostrar_aviso_resultado_desatualizado():
     )
 
 
+def escolher_colunas_preco(pdf_bytes, colunas_documento):
+    """Mostra a escolha das colunas de preço e retorna os nomes escolhidos.
+
+    Todas as colunas do documento aparecem, com quantos preços cada uma tem.
+    Para a tela se não houver colunas ou nada for escolhido.
+    """
+    documento_detect = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    colunas_busca = colunas_de_preco(documento_detect, colunas_documento)
+    precos_por_coluna = contar_precos_por_coluna(documento_detect, colunas_busca)
+    documento_detect.close()
+    if not colunas_busca:
+        st.warning(
+            "Não identifiquei as colunas deste PDF (nem um cabeçalho como "
+            "PRODUTOS / CORES / CIF, nem TAB 1/2/3). Não é seguro atualizar "
+            "automaticamente."
+        )
+        st.stop()
+
+    opcoes = [c["nome"] for c in colunas_busca]
+    # Sugere a coluna com mais preços.
+    mais_precos = max(opcoes, key=lambda n: precos_por_coluna[n])
+    selecionadas = st.multiselect(
+        "Coluna(s) que contêm os preços que deseja alterar",
+        options=opcoes,
+        default=[mais_precos] if precos_por_coluna[mais_precos] else [],
+        format_func=lambda n: f"{n} ({precos_por_coluna[n]} preço(s))",
+        help=(
+            "Todas as colunas do documento aparecem aqui, com a quantidade "
+            "de preços encontrados em cada uma. Escolha uma ou mais."
+        ),
+        key="colunas_precos_pdf",
+    )
+    if not selecionadas:
+        st.warning("Selecione pelo menos uma coluna de preços.")
+        st.stop()
+    return [n for n in opcoes if n in selecionadas]
+
+
 # ==========================================================
 # TELA PDF
 # ==========================================================
@@ -919,37 +957,7 @@ if extensao == ".pdf":
                 "para caberem vários produtos por página, em vez de um produto por folha."
             )
 
-        # Todas as colunas do documento podem ter preços para alterar.
-        documento_detect = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
-        colunas_busca = colunas_de_preco(documento_detect, colunas_documento)
-        precos_por_coluna = contar_precos_por_coluna(documento_detect, colunas_busca)
-        documento_detect.close()
-        if not colunas_busca:
-            st.warning(
-                "Não identifiquei as colunas deste PDF (nem um cabeçalho como "
-                "PRODUTOS / CORES / CIF, nem TAB 1/2/3). Não é seguro atualizar "
-                "automaticamente."
-            )
-            st.stop()
-
-        opcoes_colunas_pdf = [c["nome"] for c in colunas_busca]
-        # Sugere a coluna com mais preços.
-        mais_precos = max(opcoes_colunas_pdf, key=lambda n: precos_por_coluna[n])
-        selecionadas_pdf = st.multiselect(
-            "Coluna(s) que contêm os preços que deseja alterar",
-            options=opcoes_colunas_pdf,
-            default=[mais_precos] if precos_por_coluna[mais_precos] else [],
-            format_func=lambda n: f"{n} ({precos_por_coluna[n]} preço(s))",
-            help=(
-                "Todas as colunas do documento aparecem aqui, com a quantidade "
-                "de preços encontrados em cada uma. Escolha uma ou mais."
-            ),
-            key="colunas_precos_pdf",
-        )
-        if not selecionadas_pdf:
-            st.warning("Selecione pelo menos uma coluna de preços.")
-            st.stop()
-        selecionadas_pdf = [n for n in opcoes_colunas_pdf if n in selecionadas_pdf]
+        selecionadas_pdf = escolher_colunas_preco(conteudo_arquivo, colunas_documento)
 
         colunas_removidas = (
             [n for n in nomes_colunas_documento if n not in colunas_manter]
@@ -1045,19 +1053,53 @@ if extensao == ".pdf":
                 )
 
     elif modo_pdf == "Excel convertido do PDF":
-        parametros_conv = (id_arquivo, tuple(colunas_manter or ()))
+        multiplicar_antes = st.checkbox(
+            "Multiplicar os preços antes de converter",
+            value=True,
+            help=(
+                "Usa o multiplicador lá de cima e gera o Excel já com os "
+                "preços novos. Desmarque para converter o PDF como está."
+            ),
+            key="multiplicar_antes_excel",
+        )
+        selecionadas_conv = (
+            escolher_colunas_preco(conteudo_arquivo, colunas_documento)
+            if multiplicar_antes else []
+        )
+
+        parametros_conv = (
+            id_arquivo,
+            tuple(colunas_manter or ()),
+            multiplicar_antes,
+            multiplicador if multiplicar_antes else None,
+            tuple(selecionadas_conv),
+        )
 
         if st.button(
             "Converter PDF para Excel",
             type="primary",
         ):
             try:
+                conferencias_conv = []
                 with st.spinner("Recriando as páginas no Excel..."):
-                    pdf_base = conteudo_arquivo
-                    if colunas_documento:
+                    if multiplicar_antes:
+                        # Mesmo processo do PDF com preços atualizados
+                        # (inclusive a escolha de colunas), no layout original.
+                        pdf_base, conferencias_conv = atualizar_pdf_mantendo_layout(
+                            arquivo_pdf=conteudo_arquivo,
+                            multiplicador=multiplicador,
+                            deixar_fundo_branco=False,
+                            formato_saida="Manter layout original",
+                            colunas_precos=selecionadas_conv,
+                            colunas_documento=colunas_documento,
+                            colunas_manter=colunas_manter,
+                        )
+                    elif colunas_documento:
                         pdf_base = remover_colunas(
                             conteudo_arquivo, colunas_documento, colunas_manter
                         )
+                    else:
+                        pdf_base = conteudo_arquivo
                     resultado, quantidade_paginas, paginas_como_imagem = (
                         converter_pdf_para_excel(pdf_base)
                     )
@@ -1068,7 +1110,12 @@ if extensao == ".pdf":
                     "xlsx": resultado,
                     "paginas": quantidade_paginas,
                     "paginas_como_imagem": paginas_como_imagem,
-                    "nome_saida": Path(nome_arquivo).stem + "_convertido.xlsx",
+                    "multiplicou": multiplicar_antes,
+                    "conferencias": conferencias_conv,
+                    "nome_saida": Path(nome_arquivo).stem + (
+                        "_precos_atualizados.xlsx" if multiplicar_antes
+                        else "_convertido.xlsx"
+                    ),
                 }
 
             except Exception as erro:
@@ -1096,6 +1143,22 @@ if extensao == ".pdf":
                     + ", ".join(str(p) for p in res_conv["paginas_como_imagem"])
                     + ". Elas foram incluídas como imagem."
                 )
+            if res_conv["multiplicou"]:
+                if res_conv["conferencias"]:
+                    st.info(
+                        str(len(res_conv["conferencias"]))
+                        + " preço(s) multiplicado(s) antes da conversão."
+                    )
+                    st.dataframe(
+                        pd.DataFrame(res_conv["conferencias"]),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.warning(
+                        "Nenhum preço foi encontrado na(s) coluna(s) escolhida(s); "
+                        "o Excel saiu com os preços originais."
+                    )
 
             st.download_button(
                 label="⬇️ Baixar Excel convertido",

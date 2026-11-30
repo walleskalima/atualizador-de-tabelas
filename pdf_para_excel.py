@@ -22,6 +22,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.properties import PageSetupProperties
 
+from colunas_pdf import segmentos_do_span
+
 PT_PARA_PX = 96 / 72
 TOLERANCIA_X = 2.0  # pontos: bordas mais próximas que isso viram uma só
 TOLERANCIA_Y = 1.0
@@ -50,7 +52,10 @@ def _nome_fonte_excel(nome_pdf):
     # Nomes internos ("CIDFont+F1" -> "F1") não existem no Excel.
     if len(nome) < 3 or re.fullmatch(r"[A-Z]{0,2}\d+", nome) or nome.lower().startswith("cidfont"):
         return "Arial"
-    return nome
+    # Fontes padrão do PDF que o Excel do Windows não tem (ex.: preços
+    # reescritos pelo próprio app, em Helvetica).
+    equivalentes = {"helvetica": "Arial", "times": "Times New Roman", "courier": "Courier New"}
+    return equivalentes.get(nome.lower(), nome)
 
 
 def mapa_fontes_reais(documento):
@@ -108,15 +113,16 @@ def _textos_da_pagina(pagina, fontes_reais):
             continue
         for linha in bloco.get("lines", []):
             atual = None
-            for span in linha.get("spans", []):
-                chars = span.get("chars", [])
-                visiveis = [c for c in chars if not c["c"].isspace()]
-                texto = "".join(c["c"] for c in chars).strip()
-                if not visiveis or not texto:
+            for span, seg in (
+                (s, g) for s in linha.get("spans", []) for g in segmentos_do_span(s)
+            ):
+                # Cada pedaço do span separado (o PDF pode ter juntado
+                # textos vizinhos, ex.: "AMADEIRADO      R$").
+                texto = seg["texto"].strip()
+                if not texto:
                     continue
 
-                x0 = min(c["bbox"][0] for c in visiveis)
-                x1 = max(c["bbox"][2] for c in visiveis)
+                x0, x1 = seg["x0"], seg["x1"]
                 y0, y1 = span["bbox"][1], span["bbox"][3]
                 estilo = _estilo_span(span, fontes_reais)
                 tamanho = estilo["tamanho"]
@@ -138,7 +144,47 @@ def _textos_da_pagina(pagina, fontes_reais):
                     "y0": y0, "y1": y1, "estilo": estilo,
                 }
                 itens.append(atual)
-    return itens
+    return _juntar_moeda_e_valor(itens)
+
+
+NUMERO_PRECO = re.compile(r"(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}")
+
+
+def _juntar_moeda_e_valor(itens):
+    """Junta um "R$" solto com o número à direita na mesma linha.
+
+    No PDF eles costumam ser textos separados (R$ à esquerda, número à
+    direita). Em células separadas o número fica sem espaço e o Excel
+    mostra "#####"; juntos, viram uma célula com formato contábil.
+    """
+    usados = set()
+    juntos = []
+    for i, moeda in enumerate(itens):
+        if i in usados or moeda["texto"].upper() != "R$":
+            continue
+        altura = moeda["y1"] - moeda["y0"]
+        centro = (moeda["y0"] + moeda["y1"]) / 2
+        candidatos = [
+            (j, t) for j, t in enumerate(itens)
+            if j not in usados and j != i
+            and NUMERO_PRECO.fullmatch(t["texto"])
+            # Folga maior: o número reescrito pelo app (Helvetica) tem
+            # caixa um pouco diferente da do "R$" original.
+            and abs((t["y0"] + t["y1"]) / 2 - centro) < altura * 0.6
+            and -1 <= t["x0"] - moeda["x1"] < 80
+        ]
+        if not candidatos:
+            continue
+        j, numero = min(candidatos, key=lambda par: par[1]["x0"])
+        usados.update((i, j))
+        juntos.append({
+            "texto": "R$ " + numero["texto"],
+            "x0": moeda["x0"], "x1": numero["x1"],
+            "y0": min(moeda["y0"], numero["y0"]),
+            "y1": max(moeda["y1"], numero["y1"]),
+            "estilo": numero["estilo"],
+        })
+    return [t for k, t in enumerate(itens) if k not in usados] + juntos
 
 
 def _retangulos_preenchidos(pagina):
@@ -237,10 +283,12 @@ def _faixa(bordas, inicio, fim):
 
 
 def _largura_coluna_excel(pontos):
-    pixels = pontos * PT_PARA_PX
-    if pixels <= 12:
-        return round(pixels / 12, 2)
-    return round((pixels - 5) / 7, 2)
+    """Largura em pontos -> unidade de coluna do Excel.
+
+    A unidade é a largura de um dígito da fonte padrão (Calibri 11 = 7 px)
+    e já inclui a folga da célula: pixels = largura x 7.
+    """
+    return round(pontos * PT_PARA_PX / 7, 4)
 
 
 # ----------------------------------------------------------
@@ -259,7 +307,8 @@ def _valor_celula(texto):
     except ValueError:
         return texto, None
     if correspondencia.group(1):
-        return valor, '"R$" #,##0.00'
+        # Contábil: "R$" encostado à esquerda e o número à direita, como no PDF.
+        return valor, '"R$" * #,##0.00'
     return valor, "#,##0.00"
 
 
@@ -335,7 +384,14 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
     usadas = set()
     ancoras = {}      # (linha, coluna) -> célula com texto
     fim_ancora = {}   # (linha, coluna) -> (linha_fim, coluna_fim) exclusivos
-    for t, (r0, r1, c0, c1) in zip(textos, caixas_texto):
+    # Preços primeiro: se o número não cabe na célula o Excel mostra
+    # "#####", então eles pegam o espaço livre antes dos outros textos.
+    ordem = sorted(
+        range(len(textos)),
+        key=lambda i: 0 if _valor_celula(textos[i]["texto"])[1] else 1,
+    )
+    for i in ordem:
+        t, (r0, r1, c0, c1) = textos[i], caixas_texto[i]
         valor, formato = _valor_celula(t["texto"])
         alinhar_direita = formato is not None
         r0_original = r0
@@ -381,11 +437,26 @@ def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
                 for r in range(r0, r1)
             )
 
+        # Largura que o texto deve precisar no Excel (as fontes do Excel
+        # costumam sair mais largas que no PDF). Para números conta o
+        # texto exibido, ex.: "R$ 2.485,00".
+        tamanho = t["estilo"]["tamanho"]
+        necessario = max(
+            (t["x1"] - t["x0"]) * 1.15,
+            len(t["texto"]) * tamanho * (0.66 if alinhar_direita else 0.5),
+        ) + 6
+
+        def largura(a, b):
+            return bx[b] - bx[a]
+
         if alinhar_direita:
-            while livre(c0 - 1):
+            while largura(c0, c1) < necessario and livre(c0 - 1):
                 c0 -= 1
+            # Sem espaço à esquerda: usa o que houver à direita.
+            while largura(c0, c1) < necessario and livre(c1):
+                c1 += 1
         else:
-            while livre(c1):
+            while largura(c0, c1) < necessario and livre(c1):
                 c1 += 1
 
         usadas.update((r, c) for r in range(r0, r1) for c in range(c0, c1))
