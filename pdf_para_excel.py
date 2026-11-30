@@ -1,0 +1,442 @@
+"""Converte um PDF em Excel mantendo o layout de cada página.
+
+Cada página vira uma aba. As posições do PDF definem a grade de linhas e
+colunas; faixas coloridas viram cores de célula, fotos ficam no mesmo
+lugar e os textos mantêm fonte, tamanho, cor e negrito. Preços viram
+números de verdade, formatados como no PDF, para poderem ser editados
+e recalculados.
+"""
+
+import bisect
+import io
+import re
+
+import pymupdf
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as ExcelImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
+
+PT_PARA_PX = 96 / 72
+TOLERANCIA_X = 2.0  # pontos: bordas mais próximas que isso viram uma só
+TOLERANCIA_Y = 1.0
+
+PRECO_COMPLETO = re.compile(r"(R\$\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}")
+
+
+# ----------------------------------------------------------
+# Leitura da página
+# ----------------------------------------------------------
+
+def _cor_hex(cor):
+    if isinstance(cor, int):
+        r, g, b = (cor >> 16) & 255, (cor >> 8) & 255, cor & 255
+    else:
+        r, g, b = (max(0, min(255, round(c * 255))) for c in cor[:3])
+    return f"{r:02X}{g:02X}{b:02X}"
+
+
+def _nome_fonte_excel(nome_pdf):
+    """'ABCDEF+Calibri-Bold' -> 'Calibri'; 'TimesNewRomanPSMT' -> 'Times New Roman'."""
+    nome = str(nome_pdf).split("+")[-1]
+    nome = re.split(r"[-,]", nome)[0]
+    nome = re.sub(r"(PSMT|MT|PS)$", "", nome)
+    nome = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", nome).strip()
+    # Nomes internos ("CIDFont+F1" -> "F1") não existem no Excel.
+    if len(nome) < 3 or re.fullmatch(r"[A-Z]{0,2}\d+", nome) or nome.lower().startswith("cidfont"):
+        return "Arial"
+    return nome
+
+
+def mapa_fontes_reais(documento):
+    """'CIDFont+F1' -> 'Arial Bold', lendo o nome gravado dentro da fonte.
+
+    Muitos PDFs gerados pelo Excel/Word guardam as fontes com nomes
+    internos genéricos; o nome verdadeiro fica no próprio arquivo da fonte.
+    """
+    mapa = {}
+    vistos = set()
+    for pagina in documento:
+        for xref, _, _, nome_pdf, *_ in pagina.get_fonts(full=True):
+            if xref in vistos or nome_pdf in mapa:
+                continue
+            vistos.add(xref)
+            try:
+                arquivo_fonte = documento.extract_font(xref)[3]
+                if arquivo_fonte:
+                    nome_real = pymupdf.Font(fontbuffer=arquivo_fonte).name
+                    if nome_real and not nome_real.lower().startswith("cidfont"):
+                        mapa[nome_pdf] = nome_real
+            except Exception:
+                # Sem o nome real, cai na regra pelo nome do PDF.
+                pass
+    return mapa
+
+
+def _estilo_span(span, fontes_reais):
+    nome_pdf = span.get("font", "")
+    nome_real = fontes_reais.get(nome_pdf, nome_pdf)
+    nome = (str(nome_pdf) + " " + str(nome_real)).lower()
+    flags = int(span.get("flags", 0) or 0)
+    familia = re.sub(
+        r"\s+(Regular|Bold|Italic|Oblique|Black|Heavy)(\s+(Italic|Oblique))?$",
+        "", str(nome_real),
+    )
+    return {
+        "fonte": _nome_fonte_excel(familia),
+        "tamanho": round(float(span.get("size", 10)), 1),
+        "cor": _cor_hex(span.get("color", 0)),
+        "negrito": bool(flags & 16) or any(p in nome for p in ("bold", "black", "heavy")),
+        "italico": bool(flags & 2) or "italic" in nome or "oblique" in nome,
+    }
+
+
+def _textos_da_pagina(pagina, fontes_reais):
+    """Trechos de texto com caixa exata (sem espaços nas pontas) e estilo.
+
+    Spans vizinhos na mesma linha e com o mesmo estilo são juntados, para
+    "R$ 1.042,00" não virar duas células quando estão colados.
+    """
+    itens = []
+    for bloco in pagina.get_text("rawdict").get("blocks", []):
+        if bloco.get("type") != 0:
+            continue
+        for linha in bloco.get("lines", []):
+            atual = None
+            for span in linha.get("spans", []):
+                chars = span.get("chars", [])
+                visiveis = [c for c in chars if not c["c"].isspace()]
+                texto = "".join(c["c"] for c in chars).strip()
+                if not visiveis or not texto:
+                    continue
+
+                x0 = min(c["bbox"][0] for c in visiveis)
+                x1 = max(c["bbox"][2] for c in visiveis)
+                y0, y1 = span["bbox"][1], span["bbox"][3]
+                estilo = _estilo_span(span, fontes_reais)
+                tamanho = estilo["tamanho"]
+
+                if (
+                    atual is not None
+                    and atual["estilo"] == estilo
+                    and 0 <= x0 - atual["x1"] < tamanho * 0.6
+                ):
+                    espaco = " " if x0 - atual["x1"] > tamanho * 0.15 else ""
+                    atual["texto"] += espaco + texto
+                    atual["x1"] = x1
+                    atual["y0"] = min(atual["y0"], y0)
+                    atual["y1"] = max(atual["y1"], y1)
+                    continue
+
+                atual = {
+                    "texto": texto, "x0": x0, "x1": x1,
+                    "y0": y0, "y1": y1, "estilo": estilo,
+                }
+                itens.append(atual)
+    return itens
+
+
+def _retangulos_preenchidos(pagina):
+    retangulos = []
+    area = pagina.rect
+    for desenho in pagina.get_drawings():
+        preenchimento = desenho.get("fill")
+        if preenchimento is None:
+            continue
+        if (desenho.get("fill_opacity") or 1) < 0.5:
+            continue
+        rect = pymupdf.Rect(desenho["rect"]) & area
+        if rect.is_empty or rect.width < 1 or rect.height < 1:
+            continue
+        retangulos.append((rect, _cor_hex(preenchimento)))
+    return retangulos
+
+
+def _png_da_imagem(documento, pagina, info, caixa):
+    """Imagem original (pelo xref); se não der, renderiza a área."""
+    xref = info.get("xref") or 0
+    if xref > 0:
+        try:
+            dados = documento.extract_image(xref)
+            smask = dados.get("smask") if dados else 0
+            # Foto JPG/PNG simples: usa o arquivo original, sem regravar
+            # (JPG regravado como PNG fica várias vezes maior).
+            if (
+                dados and not smask
+                and dados.get("ext") in ("jpeg", "jpg", "png")
+                and dados.get("colorspace") in (1, 3)
+            ):
+                return dados["image"]
+            pix = pymupdf.Pixmap(documento, xref)
+            if smask:
+                pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(documento, smask))
+            if pix.colorspace and pix.colorspace.n not in (1, 3):
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            # Não guarda resolução muito acima do tamanho impresso (~250 dpi).
+            while pix.width > caixa.width * 3.5 * 2 and pix.width > 200:
+                pix.shrink(1)
+            return pix.tobytes("png")
+        except Exception:
+            pass
+    pix = pagina.get_pixmap(matrix=pymupdf.Matrix(3, 3), clip=caixa, alpha=False)
+    return pix.tobytes("png")
+
+
+def _imagens_da_pagina(documento, pagina):
+    imagens = []
+    for info in pagina.get_image_info(xrefs=True):
+        caixa = pymupdf.Rect(info["bbox"]) & pagina.rect
+        if caixa.is_empty or caixa.width < 2 or caixa.height < 2:
+            continue
+        imagens.append((caixa, _png_da_imagem(documento, pagina, info, caixa)))
+    return imagens
+
+
+# ----------------------------------------------------------
+# Grade de linhas e colunas
+# ----------------------------------------------------------
+
+def _agrupar_bordas(valores, tolerancia):
+    bordas = []
+    for valor in sorted(valores):
+        if not bordas or valor - bordas[-1] > tolerancia:
+            bordas.append(valor)
+    return bordas
+
+
+def _indice(bordas, valor):
+    """Índice da borda mais próxima de valor."""
+    i = bisect.bisect_left(bordas, valor)
+    candidatos = [j for j in (i - 1, i) if 0 <= j < len(bordas)]
+    return min(candidatos, key=lambda j: abs(bordas[j] - valor))
+
+
+def _faixa(bordas, inicio, fim):
+    """Faixa [a, b) de linhas/colunas da grade que cobre inicio..fim."""
+    a = _indice(bordas, inicio)
+    b = max(_indice(bordas, fim), a + 1)
+    return a, min(b, len(bordas) - 1)
+
+
+def _largura_coluna_excel(pontos):
+    pixels = pontos * PT_PARA_PX
+    if pixels <= 12:
+        return round(pixels / 12, 2)
+    return round((pixels - 5) / 7, 2)
+
+
+# ----------------------------------------------------------
+# Montagem da aba
+# ----------------------------------------------------------
+
+def _valor_celula(texto):
+    """Preço vira número com formato de moeda; o resto fica como texto."""
+    correspondencia = PRECO_COMPLETO.fullmatch(texto)
+    if not correspondencia:
+        return texto, None
+    numero = texto.upper().replace("R$", "").strip()
+    numero = numero.replace(".", "").replace(",", ".")
+    try:
+        valor = float(numero)
+    except ValueError:
+        return texto, None
+    if correspondencia.group(1):
+        return valor, '"R$" #,##0.00'
+    return valor, "#,##0.00"
+
+
+def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
+    largura, altura = pagina.rect.width, pagina.rect.height
+    textos = _textos_da_pagina(pagina, fontes_reais or {})
+    retangulos = _retangulos_preenchidos(pagina)
+    imagens = _imagens_da_pagina(documento, pagina)
+
+    xs, ys = [0, largura], [0, altura]
+    for t in textos:
+        xs += [t["x0"], t["x1"]]
+        ys += [t["y0"], t["y1"]]
+    for caixa, _ in retangulos + imagens:
+        xs += [caixa.x0, caixa.x1]
+        ys += [caixa.y0, caixa.y1]
+
+    bx = _agrupar_bordas([min(max(x, 0), largura) for x in xs], TOLERANCIA_X)
+    by = _agrupar_bordas([min(max(y, 0), altura) for y in ys], TOLERANCIA_Y)
+    total_colunas, total_linhas = len(bx) - 1, len(by) - 1
+
+    for c in range(total_colunas):
+        planilha.column_dimensions[get_column_letter(c + 1)].width = (
+            _largura_coluna_excel(bx[c + 1] - bx[c])
+        )
+    for r in range(total_linhas):
+        planilha.row_dimensions[r + 1].height = round(by[r + 1] - by[r], 2)
+
+    # Cores de fundo, na ordem em que o PDF desenha (o último vence).
+    cor_celula = {}
+    for caixa, cor in retangulos:
+        r0, r1 = _faixa(by, caixa.y0, caixa.y1)
+        c0, c1 = _faixa(bx, caixa.x0, caixa.x1)
+        for r in range(r0, r1):
+            for c in range(c0, c1):
+                cor_celula[(r, c)] = cor
+    for (r, c), cor in cor_celula.items():
+        if cor != "FFFFFF":
+            planilha.cell(r + 1, c + 1).fill = PatternFill(
+                fill_type="solid", fgColor=cor
+            )
+
+    # Células reservadas: caixas de texto e áreas de imagem.
+    reservadas = set()
+    caixas_texto = []
+    for t in textos:
+        r0, r1 = _faixa(by, t["y0"], t["y1"])
+        c0, c1 = _faixa(bx, t["x0"], t["x1"])
+        caixas_texto.append((r0, r1, c0, c1))
+        reservadas.update((r, c) for r in range(r0, r1) for c in range(c0, c1))
+    for caixa, _ in imagens:
+        r0, r1 = _faixa(by, caixa.y0, caixa.y1)
+        c0, c1 = _faixa(bx, caixa.x0, caixa.x1)
+        reservadas.update((r, c) for r in range(r0, r1) for c in range(c0, c1))
+
+    usadas = set()
+    ancoras = {}      # (linha, coluna) -> célula com texto
+    fim_ancora = {}   # (linha, coluna) -> (linha_fim, coluna_fim) exclusivos
+    for t, (r0, r1, c0, c1) in zip(textos, caixas_texto):
+        valor, formato = _valor_celula(t["texto"])
+        alinhar_direita = formato is not None
+        r0_original = r0
+
+        def linha_ocupada(r):
+            return any((r, c) in usadas for c in range(c0, c1))
+
+        # A caixa do PDF inclui a folga da fonte e pode encostar no texto
+        # de cima ou de baixo: recua para as linhas livres.
+        while r0 < r1 and linha_ocupada(r0):
+            r0 += 1
+        while r1 > r0 and linha_ocupada(r1 - 1):
+            r1 -= 1
+        if r0 >= r1 or any((r, c) in usadas for r in range(r0, r1) for c in range(c0, c1)):
+            # Sem espaço próprio: junta ao texto que já ocupa o lugar,
+            # para nada se perder.
+            r_ref, c_ref = r0_original, c0
+            for (r_a, c_a), celula_a in ancoras.items():
+                r_fim, c_fim = fim_ancora[(r_a, c_a)]
+                if r_a <= r_ref < r_fim and c_a <= c_ref < c_fim:
+                    celula_a.value = str(celula_a.value) + " " + t["texto"]
+                    break
+            continue
+
+        # A célula mesclada inteira usa a cor da primeira célula: mantém
+        # só as linhas com a cor do meio do texto (ex.: título numa faixa
+        # vermelha cuja caixa começa um pouco acima da faixa).
+        # As letras ficam na parte de baixo da caixa (a folga é em cima).
+        y_letras = t["y0"] + 0.65 * (t["y1"] - t["y0"])
+        r_letras = min(max(bisect.bisect_right(by, y_letras) - 1, r0), r1 - 1)
+        cor_ancora = cor_celula.get((r_letras, c0))
+        while r1 - r0 > 1 and cor_celula.get((r0, c0)) != cor_ancora:
+            r0 += 1
+        while r1 - r0 > 1 and cor_celula.get((r1 - 1, c0)) != cor_ancora:
+            r1 -= 1
+
+        # Dá folga para o texto não ser cortado (a fonte do Excel pode
+        # ficar um pouco mais larga), usando só células livres de mesma cor.
+
+        def livre(c):
+            return 0 <= c < total_colunas and all(
+                (r, c) not in reservadas and (r, c) not in usadas
+                and cor_celula.get((r, c)) == cor_ancora
+                for r in range(r0, r1)
+            )
+
+        if alinhar_direita:
+            while livre(c0 - 1):
+                c0 -= 1
+        else:
+            while livre(c1):
+                c1 += 1
+
+        usadas.update((r, c) for r in range(r0, r1) for c in range(c0, c1))
+
+        celula = planilha.cell(r0 + 1, c0 + 1, valor)
+        ancoras[(r0, c0)] = celula
+        fim_ancora[(r0, c0)] = (r1, c1)
+        if formato:
+            celula.number_format = formato
+        e = t["estilo"]
+        celula.font = Font(
+            name=e["fonte"], size=e["tamanho"], bold=e["negrito"],
+            italic=e["italico"], color=e["cor"],
+        )
+        celula.alignment = Alignment(
+            horizontal="right" if alinhar_direita else "left",
+            vertical="center",
+            wrap_text=False,
+        )
+        if r1 - r0 > 1 or c1 - c0 > 1:
+            planilha.merge_cells(
+                start_row=r0 + 1, start_column=c0 + 1,
+                end_row=r1, end_column=c1,
+            )
+
+    # Fotos presas às células, para acompanharem a grade.
+    for caixa, png in imagens:
+        r0, r1 = _faixa(by, caixa.y0, caixa.y1)
+        c0, c1 = _faixa(bx, caixa.x0, caixa.x1)
+        imagem = ExcelImage(io.BytesIO(png))
+        imagem.anchor = TwoCellAnchor(
+            editAs="oneCell",
+            _from=AnchorMarker(col=c0, row=r0),
+            to=AnchorMarker(col=c1, row=r1),
+        )
+        planilha.add_image(imagem)
+
+    # Visual e impressão iguais ao PDF.
+    planilha.sheet_view.showGridLines = False
+    planilha.sheet_view.zoomScale = 100
+    planilha.page_setup.paperSize = planilha.PAPERSIZE_A4
+    planilha.page_setup.orientation = "landscape" if largura > altura else "portrait"
+    planilha.page_setup.fitToWidth = 1
+    planilha.page_setup.fitToHeight = 1
+    planilha.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    for lado in ("left", "right", "top", "bottom"):
+        setattr(planilha.page_margins, lado, 0.2)
+    planilha.print_area = "A1:{}{}".format(
+        get_column_letter(max(total_colunas, 1)), max(total_linhas, 1)
+    )
+
+
+def inserir_pagina_como_imagem(planilha, pagina):
+    """Plano B: a página inteira como imagem."""
+    pix = pagina.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
+    imagem = ExcelImage(io.BytesIO(pix.tobytes("png")))
+    planilha.add_image(imagem, "A1")
+
+
+def converter_pdf_para_excel(arquivo_pdf):
+    """Retorna (bytes do xlsx, quantidade de páginas, páginas que viraram imagem)."""
+    documento = pymupdf.open(stream=arquivo_pdf, filetype="pdf")
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    paginas_como_imagem = []
+    fontes_reais = mapa_fontes_reais(documento)
+
+    for numero_pagina, pagina in enumerate(documento, start=1):
+        planilha = workbook.create_sheet("Página " + str(numero_pagina))
+        try:
+            montar_pagina_no_excel(planilha, documento, pagina, fontes_reais)
+        except Exception:
+            # Não perde a página: recria a aba com a página como imagem.
+            workbook.remove(planilha)
+            planilha = workbook.create_sheet(
+                "Página " + str(numero_pagina), numero_pagina - 1
+            )
+            inserir_pagina_como_imagem(planilha, pagina)
+            paginas_como_imagem.append(numero_pagina)
+
+    quantidade_paginas = documento.page_count
+    documento.close()
+
+    arquivo_final = io.BytesIO()
+    workbook.save(arquivo_final)
+    return arquivo_final.getvalue(), quantidade_paginas, paginas_como_imagem

@@ -7,10 +7,10 @@ from pathlib import Path
 import pandas as pd
 import pymupdf
 import streamlit as st
-from openpyxl import Workbook, load_workbook
-from openpyxl.drawing.image import Image as ExcelImage
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter
+
+from pdf_para_excel import converter_pdf_para_excel
 
 
 # ==========================================================
@@ -882,240 +882,6 @@ def atualizar_excel(
 
 
 # ==========================================================
-# PDF -> EXCEL
-# ==========================================================
-
-def criar_cabecalho(planilha, titulos):
-    for numero_coluna, titulo in enumerate(titulos, start=1):
-        celula = planilha.cell(
-            1,
-            numero_coluna,
-            titulo,
-        )
-
-        celula.font = Font(
-            bold=True,
-            color="FFFFFF",
-        )
-
-        celula.fill = PatternFill(
-            fill_type="solid",
-            fgColor="1F4E78",
-        )
-
-        celula.alignment = Alignment(
-            horizontal="center",
-            vertical="center",
-            wrap_text=True,
-        )
-
-
-def inserir_pagina_pdf_como_imagem(planilha, pagina):
-    pix = pagina.get_pixmap(
-        matrix=pymupdf.Matrix(1.4, 1.4),
-        alpha=False,
-    )
-
-    imagem_bytes = pix.tobytes("png")
-
-    # Em memória: não deixa arquivos temporários no disco.
-    imagem_excel = ExcelImage(io.BytesIO(imagem_bytes))
-
-    largura_maxima = 1100
-
-    if imagem_excel.width > largura_maxima:
-        proporcao = largura_maxima / imagem_excel.width
-
-        imagem_excel.width = int(imagem_excel.width * proporcao)
-        imagem_excel.height = int(imagem_excel.height * proporcao)
-
-    planilha.add_image(imagem_excel, "A1")
-    planilha.column_dimensions["A"].width = 20
-
-
-def adicionar_tabela_extraida(
-    planilha,
-    tabela,
-    linha_inicial,
-    numero_pagina,
-):
-    dados = tabela.extract()
-
-    if not dados:
-        return linha_inicial
-
-    celula_titulo = planilha.cell(
-        linha_inicial,
-        1,
-        "Tabela encontrada - Página " + str(numero_pagina),
-    )
-
-    celula_titulo.font = Font(
-        bold=True,
-        color="FFFFFF",
-    )
-
-    celula_titulo.fill = PatternFill(
-        fill_type="solid",
-        fgColor="4F81BD",
-    )
-
-    linha_inicial += 1
-
-    for linha_pdf in dados:
-        for numero_coluna, valor in enumerate(
-            linha_pdf,
-            start=1,
-        ):
-            celula = planilha.cell(
-                linha_inicial,
-                numero_coluna,
-                valor,
-            )
-
-            celula.alignment = Alignment(
-                vertical="top",
-                wrap_text=True,
-            )
-
-        linha_inicial += 1
-
-    return linha_inicial + 2
-
-
-def converter_pdf_para_excel(arquivo_pdf):
-    documento = pymupdf.open(
-        stream=arquivo_pdf,
-        filetype="pdf",
-    )
-
-    workbook = Workbook()
-
-    planilha_tabelas = workbook.active
-    planilha_tabelas.title = "Tabelas extraídas"
-
-    planilha_texto = workbook.create_sheet("Texto por página")
-
-    criar_cabecalho(
-        planilha_texto,
-        [
-            "Página",
-            "Texto extraído",
-        ],
-    )
-
-    planilha_texto.column_dimensions["A"].width = 12
-    planilha_texto.column_dimensions["B"].width = 100
-    planilha_texto.freeze_panes = "A2"
-
-    linha_texto = 2
-    linha_tabelas = 1
-    quantidade_tabelas = 0
-    paginas_com_erro = []
-
-    for numero_pagina, pagina in enumerate(
-        documento,
-        start=1,
-    ):
-        texto_pagina = pagina.get_text("text")
-
-        for linha in texto_pagina.splitlines():
-            linha = linha.strip()
-
-            if not linha:
-                continue
-
-            planilha_texto.cell(
-                linha_texto,
-                1,
-                numero_pagina,
-            )
-
-            celula_texto = planilha_texto.cell(
-                linha_texto,
-                2,
-                linha,
-            )
-
-            celula_texto.alignment = Alignment(
-                vertical="top",
-                wrap_text=True,
-            )
-
-            linha_texto += 1
-
-        try:
-            resultado_tabelas = pagina.find_tables()
-
-            for tabela in resultado_tabelas.tables:
-                linha_tabelas = adicionar_tabela_extraida(
-                    planilha_tabelas,
-                    tabela,
-                    linha_tabelas,
-                    numero_pagina,
-                )
-
-                quantidade_tabelas += 1
-
-        except Exception:
-            # Não interrompe a conversão, mas avisa o usuário depois.
-            paginas_com_erro.append(numero_pagina)
-
-        planilha_visual = workbook.create_sheet(
-            "Visual página " + str(numero_pagina)
-        )
-
-        inserir_pagina_pdf_como_imagem(
-            planilha_visual,
-            pagina,
-        )
-
-    planilha_tabelas.column_dimensions["A"].width = 32
-
-    for numero_coluna in range(2, 20):
-        letra = get_column_letter(numero_coluna)
-        planilha_tabelas.column_dimensions[letra].width = 22
-
-    planilha_info = workbook.create_sheet("Informações")
-
-    planilha_info["A1"] = "Conversão de PDF para Excel"
-    planilha_info["A1"].font = Font(
-        bold=True,
-        size=14,
-    )
-
-    planilha_info["A3"] = "Tabelas identificadas"
-    planilha_info["B3"] = quantidade_tabelas
-
-    planilha_info["A5"] = "Observação"
-    planilha_info["A5"].font = Font(bold=True)
-
-    planilha_info["B5"] = (
-        "A aba 'Tabelas extraídas' contém tabelas reconhecidas. "
-        "A aba 'Texto por página' contém conteúdo editável. "
-        "As abas 'Visual página N' preservam a aparência das páginas "
-        "originais como imagem."
-    )
-
-    planilha_info["B5"].alignment = Alignment(
-        wrap_text=True,
-        vertical="top",
-    )
-
-    planilha_info.column_dimensions["A"].width = 28
-    planilha_info.column_dimensions["B"].width = 100
-    planilha_info.row_dimensions[5].height = 75
-
-    arquivo_final = io.BytesIO()
-    workbook.save(arquivo_final)
-    arquivo_final.seek(0)
-
-    documento.close()
-
-    return arquivo_final.getvalue(), quantidade_tabelas, paginas_com_erro
-
-
-# ==========================================================
 # INTERFACE PRINCIPAL
 # ==========================================================
 
@@ -1324,16 +1090,16 @@ if extensao == ".pdf":
             type="primary",
         ):
             try:
-                with st.spinner("Extraindo textos, tabelas e páginas..."):
-                    resultado, quantidade_tabelas, paginas_com_erro = (
+                with st.spinner("Recriando as páginas no Excel..."):
+                    resultado, quantidade_paginas, paginas_como_imagem = (
                         converter_pdf_para_excel(conteudo_arquivo)
                     )
 
                 st.session_state["res_conv"] = {
                     "arquivo": id_arquivo,
                     "xlsx": resultado,
-                    "tabelas": quantidade_tabelas,
-                    "paginas_com_erro": paginas_com_erro,
+                    "paginas": quantidade_paginas,
+                    "paginas_como_imagem": paginas_como_imagem,
                     "nome_saida": Path(nome_arquivo).stem + "_convertido.xlsx",
                 }
 
@@ -1349,14 +1115,15 @@ if extensao == ".pdf":
         if res_conv and res_conv["arquivo"] == id_arquivo:
             st.success(
                 "Excel pronto. "
-                + str(res_conv["tabelas"])
-                + " tabela(s) identificada(s)."
+                + str(res_conv["paginas"])
+                + " página(s) recriada(s) com o mesmo layout, uma por aba. "
+                "Os preços viram números e podem ser editados."
             )
-            if res_conv["paginas_com_erro"]:
+            if res_conv["paginas_como_imagem"]:
                 st.warning(
-                    "Não foi possível procurar tabelas na(s) página(s) "
-                    + ", ".join(str(p) for p in res_conv["paginas_com_erro"])
-                    + ". O texto e a imagem dessas páginas foram incluídos normalmente."
+                    "Não foi possível recriar o layout da(s) página(s) "
+                    + ", ".join(str(p) for p in res_conv["paginas_como_imagem"])
+                    + ". Elas foram incluídas como imagem."
                 )
 
             st.download_button(
