@@ -10,6 +10,7 @@ import streamlit as st
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter
 
+from colunas_pdf import detectar_colunas, remover_colunas
 from pdf_para_excel import converter_pdf_para_excel
 
 
@@ -27,9 +28,6 @@ st.title("💰 Atualizador de Preços")
 st.caption(
     "PDF → PDF, PDF → Excel e Excel → Excel."
 )
-
-CINZA_CABECALHO = (0.75, 0.75, 0.75)
-
 
 # ==========================================================
 # PREÇOS E ARREDONDAMENTO
@@ -295,114 +293,6 @@ def localizar_precos_na_pagina(pagina, colunas_precos=(1,), centros=None):
     return encontrados
 
 
-def limite_direito_conteudo(pagina, margem=12):
-    """Maior x ocupado por texto na página + margem."""
-    xs = [palavra[2] for palavra in pagina.get_text("words")]
-    if not xs:
-        return pagina.rect.width
-    return min(pagina.rect.width, max(xs) + margem)
-
-
-def remover_colunas_pdf(pagina, colunas_remover, centros=None):
-    """Apaga cabeçalhos/preços das colunas escolhidas e recorta a página
-    no limite real do conteúdo quando as colunas removidas são as finais."""
-    colunas_remover = set(colunas_remover or [])
-    if not colunas_remover:
-        return
-
-    if centros is None:
-        centros = localizar_cabecalhos_tabelas(pagina)
-    if not centros:
-        return
-
-    estrutura = pagina.get_text("dict")
-    caixas_cabecalho = []
-    caixas_preco = []
-    cabecalhos_tab1 = []
-
-    for bloco in estrutura.get("blocks", []):
-        if bloco.get("type") != 0:
-            continue
-        for linha in bloco.get("lines", []):
-            for span in linha.get("spans", []):
-                texto = span.get("text", "").strip()
-                # Mesma regra de localizar_cabecalhos_tabelas: CIF = coluna 1.
-                m = re.fullmatch(r"TAB\s*([123])|CIF", texto, re.IGNORECASE)
-                if not m:
-                    continue
-                numero = int(m.group(1)) if m.group(1) else 1
-                if numero in colunas_remover:
-                    caixas_cabecalho.append(pymupdf.Rect(span["bbox"]))
-                if numero == 1:
-                    cabecalhos_tab1.append(pymupdf.Rect(span["bbox"]))
-
-    for preco in localizar_precos_na_pagina(
-        pagina, tuple(colunas_remover), centros=centros
-    ):
-        caixas_preco.append(preco["rect"])
-
-    # Cabeçalhos são apagados com o MESMO cinza da faixa, para não
-    # deixar um retângulo branco; preços são apagados em branco.
-    for caixa in caixas_cabecalho:
-        pagina.add_redact_annot(
-            pymupdf.Rect(caixa.x0 - 1, caixa.y0 - 1,
-                         caixa.x1 + 1, caixa.y1 + 1),
-            fill=CINZA_CABECALHO,
-        )
-
-    for caixa in caixas_preco:
-        pagina.add_redact_annot(
-            pymupdf.Rect(caixa.x0 - 1, caixa.y0 - 0.5,
-                         caixa.x1 + 1, caixa.y1 + 0.5),
-            fill=(1, 1, 1),
-        )
-
-    if caixas_cabecalho or caixas_preco:
-        pagina.apply_redactions(
-            images=pymupdf.PDF_REDACT_IMAGE_NONE,
-            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-            text=pymupdf.PDF_REDACT_TEXT_REMOVE,
-        )
-
-    colunas_mantidas = [n for n in centros if n not in colunas_remover]
-    if not colunas_mantidas:
-        return
-
-    ultima_mantida = max(colunas_mantidas, key=lambda n: centros[n])
-    so_removeu_a_direita = all(
-        n in colunas_remover
-        for n in centros
-        if centros[n] > centros[ultima_mantida]
-    )
-
-    if not so_removeu_a_direita:
-        return
-
-    # Limite pelo conteúdo real (preços novos já inseridos), nunca "centro + N".
-    limite_direito = limite_direito_conteudo(pagina)
-    if limite_direito <= 100:
-        return
-
-    pagina.set_cropbox(
-        pymupdf.Rect(0, 0, limite_direito, pagina.rect.height)
-    )
-
-    # Garante que a faixa cinza do cabeçalho vai até a borda final.
-    for cabecalho in cabecalhos_tab1:
-        if cabecalho.x1 + 2 < limite_direito:
-            pagina.draw_rect(
-                pymupdf.Rect(
-                    cabecalho.x1 + 2,
-                    cabecalho.y0 - 1,
-                    limite_direito,
-                    cabecalho.y1 + 1,
-                ),
-                color=None,
-                fill=CINZA_CABECALHO,
-                overlay=False,
-            )
-
-
 def colocar_fundo_branco(pagina):
     pagina.draw_rect(
         pagina.rect,
@@ -523,10 +413,13 @@ def atualizar_pdf_mantendo_layout(
     arquivo_pdf,
     multiplicador,
     deixar_fundo_branco=True,
-    colunas_remover=(),
     formato_saida="Manter layout original",
     colunas_precos=(1,),
+    colunas_documento=(),
+    colunas_manter=None,
 ):
+    """colunas_documento vem de detectar_colunas; só as colunas cujos
+    nomes estão em colunas_manter ficam no PDF final (None = todas)."""
     documento = pymupdf.open(
         stream=arquivo_pdf,
         filetype="pdf",
@@ -639,8 +532,6 @@ def atualizar_pdf_mantendo_layout(
                 }
             )
 
-        remover_colunas_pdf(pagina, colunas_remover, centros=centros)
-
     arquivo_final = io.BytesIO()
 
     documento.save(
@@ -653,6 +544,11 @@ def atualizar_pdf_mantendo_layout(
     arquivo_final.seek(0)
 
     pdf_processado = arquivo_final.getvalue()
+
+    if colunas_documento and colunas_manter is not None:
+        pdf_processado = remover_colunas(
+            pdf_processado, colunas_documento, colunas_manter
+        )
 
     if aumentar_preco:
         pdf_processado = ampliar_catalogo_para_impressao(pdf_processado)
@@ -936,6 +832,38 @@ if extensao == ".pdf":
         ],
     )
 
+    # Colunas do documento (pela linha de cabeçalho, ex.: PRODUTOS,
+    # DIMENSÕES, CORES, CIF), para escolher quais aparecem no resultado.
+    documento_colunas = pymupdf.open(stream=conteudo_arquivo, filetype="pdf")
+    colunas_documento = detectar_colunas(documento_colunas)
+    documento_colunas.close()
+
+    st.markdown("**Colunas do arquivo final**")
+    if colunas_documento:
+        nomes_colunas_documento = [c["nome"] for c in colunas_documento]
+        colunas_manter = st.multiselect(
+            "Escolha as colunas que devem aparecer",
+            options=nomes_colunas_documento,
+            # Por padrão as tabelas TAB 2 e TAB 3 saem, como antes.
+            default=[
+                n for n in nomes_colunas_documento
+                if not re.fullmatch(r"TAB\s*[23]", n, re.IGNORECASE)
+            ],
+            help="As colunas que você tirar somem e as da direita encostam nas da esquerda.",
+            key="colunas_manter_pdf",
+        )
+        if not colunas_manter:
+            st.warning("Selecione pelo menos uma coluna.")
+            st.stop()
+        # Mantém a ordem do documento.
+        colunas_manter = [n for n in nomes_colunas_documento if n in colunas_manter]
+    else:
+        colunas_manter = None
+        st.caption(
+            "Não identifiquei uma linha de cabeçalho com os nomes das colunas; "
+            "o arquivo sai com todas as colunas."
+        )
+
     if modo_pdf == "PDF com preços atualizados":
         deixar_fundo_branco = st.checkbox(
             "Adicionar fundo branco atrás dos elementos",
@@ -985,18 +913,10 @@ if extensao == ".pdf":
             st.warning("Selecione pelo menos uma coluna de preços.")
             st.stop()
 
-        st.markdown("**Colunas que deseja remover do PDF**")
-        st.caption("Só é possível remover colunas que não foram selecionadas para atualização.")
-        colunas_remover = []
-        for numero_coluna in opcoes_colunas_pdf:
-            if numero_coluna in selecionadas_pdf:
-                continue
-            if st.checkbox(
-                "Remover " + nomes_colunas_pdf.get(numero_coluna, "Coluna " + str(numero_coluna)),
-                value=(numero_coluna in (2, 3)),
-                key="remover_coluna_pdf_" + str(numero_coluna),
-            ):
-                colunas_remover.append(numero_coluna)
+        colunas_removidas = (
+            [n for n in nomes_colunas_documento if n not in colunas_manter]
+            if colunas_documento else []
+        )
 
         # Tudo que muda o PDF gerado. Se algo mudar, o resultado antigo
         # deixa de ser oferecido para download.
@@ -1004,7 +924,7 @@ if extensao == ".pdf":
             id_arquivo,
             multiplicador,
             deixar_fundo_branco,
-            tuple(colunas_remover),
+            tuple(colunas_manter or ()),
             formato_saida,
             tuple(selecionadas_pdf),
         )
@@ -1019,9 +939,10 @@ if extensao == ".pdf":
                         arquivo_pdf=conteudo_arquivo,
                         multiplicador=multiplicador,
                         deixar_fundo_branco=deixar_fundo_branco,
-                        colunas_remover=colunas_remover,
                         formato_saida=formato_saida,
                         colunas_precos=selecionadas_pdf,
+                        colunas_documento=colunas_documento,
+                        colunas_manter=colunas_manter,
                     )
 
                 st.session_state["res_pdf"] = {
@@ -1029,7 +950,7 @@ if extensao == ".pdf":
                     "parametros": parametros_pdf,
                     "pdf": resultado,
                     "conferencias": conferencias,
-                    "colunas": list(colunas_remover),
+                    "colunas": colunas_removidas,
                     "colunas_precos": list(selecionadas_pdf),
                     "nome_saida": Path(nome_arquivo).stem + "_precos_atualizados.pdf",
                 }
@@ -1056,7 +977,7 @@ if extensao == ".pdf":
             else:
                 colunas_txt = (
                     " Colunas removidas: "
-                    + ", ".join(nomes_colunas_pdf.get(c, str(c)) for c in res_pdf["colunas"])
+                    + ", ".join(res_pdf["colunas"])
                     + "."
                     if res_pdf["colunas"]
                     else " Nenhuma coluna removida."
@@ -1085,18 +1006,26 @@ if extensao == ".pdf":
                 )
 
     elif modo_pdf == "Excel convertido do PDF":
+        parametros_conv = (id_arquivo, tuple(colunas_manter or ()))
+
         if st.button(
             "Converter PDF para Excel",
             type="primary",
         ):
             try:
                 with st.spinner("Recriando as páginas no Excel..."):
+                    pdf_base = conteudo_arquivo
+                    if colunas_documento:
+                        pdf_base = remover_colunas(
+                            conteudo_arquivo, colunas_documento, colunas_manter
+                        )
                     resultado, quantidade_paginas, paginas_como_imagem = (
-                        converter_pdf_para_excel(conteudo_arquivo)
+                        converter_pdf_para_excel(pdf_base)
                     )
 
                 st.session_state["res_conv"] = {
                     "arquivo": id_arquivo,
+                    "parametros": parametros_conv,
                     "xlsx": resultado,
                     "paginas": quantidade_paginas,
                     "paginas_como_imagem": paginas_como_imagem,
@@ -1112,7 +1041,9 @@ if extensao == ".pdf":
 
         res_conv = st.session_state.get("res_conv")
 
-        if res_conv and res_conv["arquivo"] == id_arquivo:
+        if res_conv and res_conv["arquivo"] == id_arquivo and res_conv["parametros"] != parametros_conv:
+            mostrar_aviso_resultado_desatualizado()
+        elif res_conv and res_conv["arquivo"] == id_arquivo:
             st.success(
                 "Excel pronto. "
                 + str(res_conv["paginas"])

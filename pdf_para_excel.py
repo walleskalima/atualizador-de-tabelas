@@ -141,13 +141,26 @@ def _textos_da_pagina(pagina, fontes_reais):
 def _retangulos_preenchidos(pagina):
     retangulos = []
     area = pagina.rect
-    for desenho in pagina.get_drawings():
+    recortes = []  # (nível, retângulo) dos recortes (clip) ativos
+    for desenho in pagina.get_drawings(extended=True):
+        nivel = desenho.get("level", 0)
+        while recortes and recortes[-1][0] >= nivel:
+            recortes.pop()
+        tipo = desenho.get("type")
+        if tipo == "clip":
+            recortes.append((nivel, pymupdf.Rect(desenho["scissor"])))
+            continue
+        if tipo == "group":
+            continue
         preenchimento = desenho.get("fill")
         if preenchimento is None:
             continue
         if (desenho.get("fill_opacity") or 1) < 0.5:
             continue
         rect = pymupdf.Rect(desenho["rect"]) & area
+        # Respeita o recorte: a faixa só aparece onde o PDF deixa.
+        for _, recorte in recortes:
+            rect &= recorte
         if rect.is_empty or rect.width < 1 or rect.height < 1:
             continue
         retangulos.append((rect, _cor_hex(preenchimento)))
