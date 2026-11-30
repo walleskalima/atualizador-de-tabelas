@@ -1086,7 +1086,8 @@ if extensao == ".pdf":
             st.success(
                 "Excel pronto. "
                 + str(res_conv["paginas"])
-                + " página(s) recriada(s) com o mesmo layout, uma por aba. "
+                + " página(s) recriada(s) com o mesmo layout, todas na mesma aba, "
+                "uma embaixo da outra. "
                 "Os preços viram números e podem ser editados."
             )
             if res_conv["paginas_como_imagem"]:

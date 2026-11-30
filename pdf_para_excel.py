@@ -1,7 +1,8 @@
 """Converte um PDF em Excel mantendo o layout de cada página.
 
-Cada página vira uma aba. As posições do PDF definem a grade de linhas e
-colunas; faixas coloridas viram cores de célula, fotos ficam no mesmo
+Todas as páginas ficam numa aba só, uma embaixo da outra (com quebra
+de página entre elas para a impressão). As posições do PDF definem a
+grade de linhas e colunas; faixas coloridas viram cores de célula, fotos ficam no mesmo
 lugar e os textos mantêm fonte, tamanho, cor e negrito. Preços viram
 números de verdade, formatados como no PDF, para poderem ser editados
 e recalculados.
@@ -9,6 +10,7 @@ e recalculados.
 
 import bisect
 import io
+import math
 import re
 
 import pymupdf
@@ -17,6 +19,7 @@ from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.properties import PageSetupProperties
 
 PT_PARA_PX = 96 / 72
@@ -260,30 +263,47 @@ def _valor_celula(texto):
     return valor, "#,##0.00"
 
 
-def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
-    largura, altura = pagina.rect.width, pagina.rect.height
-    textos = _textos_da_pagina(pagina, fontes_reais or {})
-    retangulos = _retangulos_preenchidos(pagina)
-    imagens = _imagens_da_pagina(documento, pagina)
+def _conteudo_da_pagina(documento, pagina, fontes_reais):
+    return {
+        "largura": pagina.rect.width,
+        "altura": pagina.rect.height,
+        "textos": _textos_da_pagina(pagina, fontes_reais or {}),
+        "retangulos": _retangulos_preenchidos(pagina),
+        "imagens": _imagens_da_pagina(documento, pagina),
+    }
 
-    xs, ys = [0, largura], [0, altura]
-    for t in textos:
+
+def _bordas_x(conteudo):
+    xs = [0, conteudo["largura"]]
+    for t in conteudo["textos"]:
         xs += [t["x0"], t["x1"]]
+    for caixa, _ in conteudo["retangulos"] + conteudo["imagens"]:
+        xs += [caixa.x0, caixa.x1]
+    return xs
+
+
+def montar_pagina_no_excel(planilha, conteudo, bx, linha_inicial=0):
+    """Desenha uma página do PDF a partir da linha linha_inicial (0 = linha 1).
+
+    bx são as bordas das colunas, comuns a todas as páginas da aba.
+    Retorna quantas linhas a página ocupou.
+    """
+    altura = conteudo["altura"]
+    textos = conteudo["textos"]
+    retangulos = conteudo["retangulos"]
+    imagens = conteudo["imagens"]
+    L = linha_inicial
+
+    ys = [0, altura]
+    for t in textos:
         ys += [t["y0"], t["y1"]]
     for caixa, _ in retangulos + imagens:
-        xs += [caixa.x0, caixa.x1]
         ys += [caixa.y0, caixa.y1]
-
-    bx = _agrupar_bordas([min(max(x, 0), largura) for x in xs], TOLERANCIA_X)
     by = _agrupar_bordas([min(max(y, 0), altura) for y in ys], TOLERANCIA_Y)
     total_colunas, total_linhas = len(bx) - 1, len(by) - 1
 
-    for c in range(total_colunas):
-        planilha.column_dimensions[get_column_letter(c + 1)].width = (
-            _largura_coluna_excel(bx[c + 1] - bx[c])
-        )
     for r in range(total_linhas):
-        planilha.row_dimensions[r + 1].height = round(by[r + 1] - by[r], 2)
+        planilha.row_dimensions[L + r + 1].height = round(by[r + 1] - by[r], 2)
 
     # Cores de fundo, na ordem em que o PDF desenha (o último vence).
     cor_celula = {}
@@ -295,7 +315,7 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
                 cor_celula[(r, c)] = cor
     for (r, c), cor in cor_celula.items():
         if cor != "FFFFFF":
-            planilha.cell(r + 1, c + 1).fill = PatternFill(
+            planilha.cell(L + r + 1, c + 1).fill = PatternFill(
                 fill_type="solid", fgColor=cor
             )
 
@@ -341,8 +361,8 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
             continue
 
         # A célula mesclada inteira usa a cor da primeira célula: mantém
-        # só as linhas com a cor do meio do texto (ex.: título numa faixa
-        # vermelha cuja caixa começa um pouco acima da faixa).
+        # só as linhas com a cor de onde as letras ficam (ex.: título numa
+        # faixa vermelha cuja caixa começa um pouco acima da faixa).
         # As letras ficam na parte de baixo da caixa (a folga é em cima).
         y_letras = t["y0"] + 0.65 * (t["y1"] - t["y0"])
         r_letras = min(max(bisect.bisect_right(by, y_letras) - 1, r0), r1 - 1)
@@ -354,7 +374,6 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
 
         # Dá folga para o texto não ser cortado (a fonte do Excel pode
         # ficar um pouco mais larga), usando só células livres de mesma cor.
-
         def livre(c):
             return 0 <= c < total_colunas and all(
                 (r, c) not in reservadas and (r, c) not in usadas
@@ -371,7 +390,7 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
 
         usadas.update((r, c) for r in range(r0, r1) for c in range(c0, c1))
 
-        celula = planilha.cell(r0 + 1, c0 + 1, valor)
+        celula = planilha.cell(L + r0 + 1, c0 + 1, valor)
         ancoras[(r0, c0)] = celula
         fim_ancora[(r0, c0)] = (r1, c1)
         if formato:
@@ -388,8 +407,8 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
         )
         if r1 - r0 > 1 or c1 - c0 > 1:
             planilha.merge_cells(
-                start_row=r0 + 1, start_column=c0 + 1,
-                end_row=r1, end_column=c1,
+                start_row=L + r0 + 1, start_column=c0 + 1,
+                end_row=L + r1, end_column=c1,
             )
 
     # Fotos presas às células, para acompanharem a grade.
@@ -399,53 +418,93 @@ def montar_pagina_no_excel(planilha, documento, pagina, fontes_reais=None):
         imagem = ExcelImage(io.BytesIO(png))
         imagem.anchor = TwoCellAnchor(
             editAs="oneCell",
-            _from=AnchorMarker(col=c0, row=r0),
-            to=AnchorMarker(col=c1, row=r1),
+            _from=AnchorMarker(col=c0, row=L + r0),
+            to=AnchorMarker(col=c1, row=L + r1),
         )
         planilha.add_image(imagem)
 
-    # Visual e impressão iguais ao PDF.
+    return total_linhas
+
+
+def inserir_pagina_como_imagem(planilha, pagina, linha_inicial=0):
+    """Plano B: a página inteira como imagem. Retorna as linhas ocupadas."""
+    pix = pagina.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
+    imagem = ExcelImage(io.BytesIO(pix.tobytes("png")))
+    imagem.width = pagina.rect.width * PT_PARA_PX
+    imagem.height = pagina.rect.height * PT_PARA_PX
+    imagem.anchor = "A" + str(linha_inicial + 1)
+    planilha.add_image(imagem)
+    # Linhas que somam a altura da página (o Excel limita cada linha a 409 pt).
+    partes = max(1, math.ceil(pagina.rect.height / 400))
+    for r in range(partes):
+        planilha.row_dimensions[linha_inicial + r + 1].height = round(
+            pagina.rect.height / partes, 2
+        )
+    return partes
+
+
+def converter_pdf_para_excel(arquivo_pdf):
+    """Todas as páginas numa aba só, uma embaixo da outra.
+
+    Retorna (bytes do xlsx, quantidade de páginas, páginas que viraram imagem).
+    """
+    documento = pymupdf.open(stream=arquivo_pdf, filetype="pdf")
+    fontes_reais = mapa_fontes_reais(documento)
+    paginas_como_imagem = []
+
+    conteudos = []
+    for numero_pagina, pagina in enumerate(documento, start=1):
+        try:
+            conteudos.append(_conteudo_da_pagina(documento, pagina, fontes_reais))
+        except Exception:
+            # Não perde a página: ela entra como imagem.
+            conteudos.append(None)
+            paginas_como_imagem.append(numero_pagina)
+
+    # Colunas comuns a todas as páginas (numa aba só, todas as linhas
+    # dividem as mesmas colunas).
+    largura = max(p.rect.width for p in documento)
+    xs = [0, largura]
+    for conteudo in conteudos:
+        if conteudo:
+            xs += _bordas_x(conteudo)
+    bx = _agrupar_bordas([min(max(x, 0), largura) for x in xs], TOLERANCIA_X)
+
+    workbook = Workbook()
+    planilha = workbook.active
+    planilha.title = "Tabela"
+    for c in range(len(bx) - 1):
+        planilha.column_dimensions[get_column_letter(c + 1)].width = (
+            _largura_coluna_excel(bx[c + 1] - bx[c])
+        )
+
+    linha = 0
+    for pagina, conteudo in zip(documento, conteudos):
+        if linha:
+            # Na impressão, cada página do PDF começa numa folha nova.
+            planilha.row_breaks.append(Break(id=linha))
+        if conteudo:
+            linha += montar_pagina_no_excel(planilha, conteudo, bx, linha)
+        else:
+            linha += inserir_pagina_como_imagem(planilha, pagina, linha)
+
+    # Visual e impressão iguais ao PDF: largura de uma folha, uma página
+    # do PDF por folha.
+    primeira = documento[0].rect
     planilha.sheet_view.showGridLines = False
     planilha.sheet_view.zoomScale = 100
     planilha.page_setup.paperSize = planilha.PAPERSIZE_A4
-    planilha.page_setup.orientation = "landscape" if largura > altura else "portrait"
+    planilha.page_setup.orientation = (
+        "landscape" if primeira.width > primeira.height else "portrait"
+    )
     planilha.page_setup.fitToWidth = 1
-    planilha.page_setup.fitToHeight = 1
+    planilha.page_setup.fitToHeight = 0
     planilha.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
     for lado in ("left", "right", "top", "bottom"):
         setattr(planilha.page_margins, lado, 0.2)
     planilha.print_area = "A1:{}{}".format(
-        get_column_letter(max(total_colunas, 1)), max(total_linhas, 1)
+        get_column_letter(max(len(bx) - 1, 1)), max(linha, 1)
     )
-
-
-def inserir_pagina_como_imagem(planilha, pagina):
-    """Plano B: a página inteira como imagem."""
-    pix = pagina.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
-    imagem = ExcelImage(io.BytesIO(pix.tobytes("png")))
-    planilha.add_image(imagem, "A1")
-
-
-def converter_pdf_para_excel(arquivo_pdf):
-    """Retorna (bytes do xlsx, quantidade de páginas, páginas que viraram imagem)."""
-    documento = pymupdf.open(stream=arquivo_pdf, filetype="pdf")
-    workbook = Workbook()
-    workbook.remove(workbook.active)
-    paginas_como_imagem = []
-    fontes_reais = mapa_fontes_reais(documento)
-
-    for numero_pagina, pagina in enumerate(documento, start=1):
-        planilha = workbook.create_sheet("Página " + str(numero_pagina))
-        try:
-            montar_pagina_no_excel(planilha, documento, pagina, fontes_reais)
-        except Exception:
-            # Não perde a página: recria a aba com a página como imagem.
-            workbook.remove(planilha)
-            planilha = workbook.create_sheet(
-                "Página " + str(numero_pagina), numero_pagina - 1
-            )
-            inserir_pagina_como_imagem(planilha, pagina)
-            paginas_como_imagem.append(numero_pagina)
 
     quantidade_paginas = documento.page_count
     documento.close()
